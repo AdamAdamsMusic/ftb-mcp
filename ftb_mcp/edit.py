@@ -1,0 +1,438 @@
+"""Write support for MyHeritage Family Tree Builder (.ftb) files.
+
+Edits go to a working copy which is validated and then written over the project file, after a
+timestamped backup. Family Tree Builder must be closed. FTB publishes the whole tree when it
+next synchronises, so edits made here reach MyHeritage (verified 2026-12-20 with a spouse change).
+
+Format facts this module relies on (all verified against a 4,261-person tree):
+
+* ``*_fact_main_data.date`` is a protobuf message stored as TEXT: field 1 the GEDCOM display
+  string, field 4 a struct with fields 1..18 always present. Struct: 1 kind (1 single date,
+  4 FROM/TO, 5 BET), 2 qualifier (0 none, 1 BEF, 2 AFT, 3 ABT), 3 precision (0 day, 1 month,
+  2 year), 4 day, 5 month, 6 year, 11 second year (999999 for single dates), 17 always 1,
+  18 sort key (see ``_sort_values``). An undated fact stores '' and 999999999 in the three
+  integer columns.
+* Places are per fact: every fact owns its own ``places_main_data`` row, with one or two
+  ``places_lang_data`` rows (language 16 = Polish, 0 = English).
+* Fact descriptions are ``*_fact_lang_data.header`` (language 16 for this tree).
+* Deletions are physical (FTB keeps ``delete_flag`` at 0 on main tables).
+* ``individual_main_data.last_update`` (unix seconds) and the project parameter
+  ``project_change_timestamp`` are bumped by FTB on every edit; we do the same.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import sqlite3
+import subprocess
+import time
+import uuid
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from PIL import Image
+
+POLISH = 16
+UNDATED = 999999999
+MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+QUALIFIERS = {"": 0, "BEF": 1, "AFT": 2, "ABT": 3}
+_DATE_RE = re.compile(
+    r"^(?:(ABT|BEF|AFT) )?(?:(?:(\d{1,2}) )?(" + "|".join(MONTHS) + r") )?(\d{3,4})$"
+)
+
+
+class EditError(RuntimeError):
+    """An edit could not be applied safely."""
+
+
+# ------------------------------------------------------------------ protobuf
+
+
+def _varint(n: int) -> bytes:
+    if n < 0:
+        n += 1 << 64
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _field(num: int, value: int | bytes) -> bytes:
+    if isinstance(value, bytes):
+        return _varint(num << 3 | 2) + _varint(len(value)) + value
+    return _varint(num << 3) + _varint(value)
+
+
+def _sort_values(qual: str, year: int, month: int, day: int) -> tuple[int, int, int, int]:
+    """(sorted_date, lower_bound, upper_bound, struct field 18) as FTB writes them."""
+    base = year * 10000 + month * 100 + day
+    if qual == "BEF":
+        prev = base - 1 if day or month else (year - 1) * 10000 + 9999
+        return prev, -99999999, base, prev * 10 + 6
+    if qual == "AFT":
+        end = base if day else (year * 10000 + month * 100 + 99 if month else year * 10000 + 9999)
+        return base + 1, base, 99999999, end * 10 + 5
+    return base, base, base, base * 10 + (2 if qual == "ABT" else 0)
+
+
+def encode_date(text: str) -> tuple[bytes, int, int, int]:
+    """GEDCOM date ('3 SEP 1787', 'ABT 1850', 'BEF MAR 1900') -> (blob, sorted, lower, upper)."""
+    text = " ".join(text.upper().split())
+    m = _DATE_RE.match(text)
+    if not m:
+        raise EditError(
+            f"unsupported date {text!r}; use D MON YYYY, MON YYYY or YYYY with ABT/BEF/AFT"
+        )
+    qual, day, mon, year = m.group(1) or "", int(m.group(2) or 0), m.group(3), int(m.group(4))
+    month = MONTHS.index(mon) + 1 if mon else 0
+    precision = 0 if day else (1 if month else 2)
+    sorted_, lower, upper, key = _sort_values(qual, year, month, day)
+    struct = b"".join(
+        _field(n, v)
+        for n, v in [
+            (1, 1),
+            (2, QUALIFIERS[qual]),
+            (3, precision),
+            (4, day),
+            (5, month),
+            (6, year),
+            (7, 0),
+            (8, 0),
+            (9, 0),
+            (10, 0),
+            (11, 999999),
+            (12, 0),
+            (13, 0),
+            (14, 0),
+            (15, 0),
+            (16, 0),
+            (17, 1),
+            (18, key),
+        ]
+    )
+    return _field(1, text.encode()) + _field(4, struct), sorted_, lower, upper
+
+
+# ------------------------------------------------------------------ session
+
+
+def ftb_running() -> bool:
+    """True when MyHeritage Family Tree Builder or its publisher runs on the Windows host."""
+    try:
+        out = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                "(Get-Process MyHeritage,FamilyTreePublisher -ErrorAction SilentlyContinue).Count",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise EditError(f"cannot check whether FTB is running: {exc}") from exc
+    counts = [int(x) for x in re.findall(r"^\s*(\d+)\s*$", out, re.M)]
+    return bool(counts and counts[-1] > 0)
+
+
+@dataclass
+class Session:
+    """Edits on a working copy of ``project``; ``commit`` validates and writes back."""
+
+    project: Path
+    backup_dir: Path
+    work: Path = field(init=False)
+    db: sqlite3.Connection = field(init=False)
+    touched: set[int] = field(default_factory=set)
+    log: list[str] = field(default_factory=list)
+    _files: list[tuple[bytes | Image.Image, Path]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.project = Path(self.project)
+        self.work = Path("/tmp") / f"ftb-edit-{int(time.time())}.ftb"
+        shutil.copyfile(self.project, self.work)
+        self.db = sqlite3.connect(self.work)
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.execute("BEGIN")
+
+    # -- helpers
+    def _one(self, sql: str, args: tuple[object, ...]) -> tuple[object, ...]:
+        row = self.db.execute(sql, args).fetchone()
+        if row is None:
+            raise EditError(f"not found: {sql} {args}")
+        return row
+
+    def _fact_table(self, kind: str) -> tuple[str, str]:
+        if kind not in ("individual", "family"):
+            raise EditError("kind must be individual or family")
+        return f"{kind}_fact_main_data", f"{kind}_fact_id"
+
+    def _people_of_fact(self, kind: str, fact_id: int) -> list[int]:
+        if kind == "individual":
+            return [
+                self._one(
+                    "SELECT individual_id FROM individual_fact_main_data "
+                    "WHERE individual_fact_id=?",
+                    (fact_id,),
+                )[0]
+            ]
+        fam = self._one(
+            "SELECT family_id FROM family_fact_main_data WHERE family_fact_id=?", (fact_id,)
+        )[0]
+        return [
+            r[0]
+            for r in self.db.execute(
+                "SELECT individual_id FROM family_individual_connection "
+                "WHERE family_id=? AND delete_flag=0 AND individual_role_type IN (2,3)",
+                (fam,),
+            )
+        ]
+
+    # -- operations
+    def set_date(self, kind: str, fact_id: int, date: str | None) -> None:
+        table, key = self._fact_table(kind)
+        self._one(f"SELECT 1 FROM {table} WHERE {key}=?", (fact_id,))
+        if date:
+            blob, s, lo, hi = encode_date(date)
+            self.db.execute(
+                f"UPDATE {table} SET date=CAST(? AS TEXT), sorted_date=?, "
+                f"lower_bound_search_date=?, upper_bound_search_date=? WHERE {key}=?",
+                (blob, s, lo, hi, fact_id),
+            )
+        else:
+            self.db.execute(
+                f"UPDATE {table} SET date='', sorted_date=?, lower_bound_search_date=?, "
+                f"upper_bound_search_date=? WHERE {key}=?",
+                (UNDATED, UNDATED, UNDATED, fact_id),
+            )
+        self.touched.update(self._people_of_fact(kind, fact_id))
+        self.log.append(f"{kind} fact {fact_id}: date -> {date or '(none)'}")
+
+    def set_description(self, kind: str, fact_id: int, text: str) -> None:
+        table, key = self._fact_table(kind)
+        self._one(f"SELECT 1 FROM {table} WHERE {key}=?", (fact_id,))
+        lang = f"{kind}_fact_lang_data"
+        rows = self.db.execute(
+            f"SELECT rowid FROM {lang} WHERE {key}=? AND data_language=?", (fact_id, POLISH)
+        ).fetchall()
+        if rows:
+            self.db.execute(
+                f"UPDATE {lang} SET header=? WHERE {key}=? AND data_language=?",
+                (text, fact_id, POLISH),
+            )
+        else:
+            self.db.execute(
+                f"INSERT INTO {lang} ({key}, data_language, header) VALUES (?,?,?)",
+                (fact_id, POLISH, text),
+            )
+        self.touched.update(self._people_of_fact(kind, fact_id))
+        self.log.append(f"{kind} fact {fact_id}: description -> {text}")
+
+    def set_place(self, kind: str, fact_id: int, place: str) -> None:
+        table, key = self._fact_table(kind)
+        place_id = self._one(f"SELECT place_id FROM {table} WHERE {key}=?", (fact_id,))[0]
+        if place_id is None:
+            place_id = self.db.execute("INSERT INTO places_main_data DEFAULT VALUES").lastrowid
+            self.db.execute(f"UPDATE {table} SET place_id=? WHERE {key}=?", (place_id, fact_id))
+        shared = self.db.execute(
+            "SELECT (SELECT count(*) FROM individual_fact_main_data WHERE place_id=?)"
+            " + (SELECT count(*) FROM family_fact_main_data WHERE place_id=?)",
+            (place_id, place_id),
+        ).fetchone()[0]
+        if shared > 1:
+            raise EditError(
+                f"place {place_id} is shared by {shared} facts; refusing to change all of them"
+            )
+        if self.db.execute(
+            "SELECT 1 FROM places_lang_data WHERE place_id=? AND data_language=?",
+            (place_id, POLISH),
+        ).fetchone():
+            self.db.execute(
+                "UPDATE places_lang_data SET place=? WHERE place_id=?", (place, place_id)
+            )
+        else:
+            self.db.execute(
+                "UPDATE places_lang_data SET place=? WHERE place_id=?", (place, place_id)
+            )
+            self.db.execute(
+                "INSERT INTO places_lang_data (place_id, data_language, place) VALUES (?,?,?)",
+                (place_id, POLISH, place),
+            )
+        self.touched.update(self._people_of_fact(kind, fact_id))
+        self.log.append(f"{kind} fact {fact_id}: place -> {place}")
+
+    def add_individual_fact(
+        self,
+        person_id: int,
+        token: str,
+        date: str | None = None,
+        place: str | None = None,
+        description: str | None = None,
+    ) -> int:
+        self._one("SELECT 1 FROM individual_main_data WHERE individual_id=?", (person_id,))
+        fact_id = (
+            self.db.execute(
+                "SELECT max(individual_fact_id) FROM individual_fact_main_data"
+            ).fetchone()[0]
+            + 1
+        )
+        self.db.execute(
+            "INSERT INTO individual_fact_main_data (individual_fact_id, individual_id, token, "
+            "fact_type, age, sorted_date, lower_bound_search_date, upper_bound_search_date, date, "
+            "is_current, privacy_level, guid, place_id, delete_flag, token_on_item_id) "
+            "VALUES (?,?,?,'','',?,?,?,'',1,0,?,NULL,0,NULL)",
+            (fact_id, person_id, token, UNDATED, UNDATED, UNDATED, uuid.uuid4().hex),
+        )
+        if date:
+            self.set_date("individual", fact_id, date)
+        if place:
+            self.set_place("individual", fact_id, place)
+        if description:
+            self.set_description("individual", fact_id, description)
+        self.touched.add(person_id)
+        self.log.append(f"person {person_id}: added {token} fact {fact_id}")
+        return fact_id
+
+    def replace_spouse(self, family_id: int, old_person: int, new_person: int) -> None:
+        cur = self.db.execute(
+            "UPDATE family_individual_connection SET individual_id=? WHERE family_id=? "
+            "AND individual_id=? AND individual_role_type IN (2,3) AND delete_flag=0",
+            (new_person, family_id, old_person),
+        )
+        if cur.rowcount != 1:
+            raise EditError(
+                f"family {family_id}: expected one spouse link for {old_person}, got {cur.rowcount}"
+            )
+        self.touched.update({old_person, new_person})
+        self.log.append(f"family {family_id}: spouse {old_person} -> {new_person}")
+
+    def attach_image(self, kind: str, fact_id: int, image_path: Path, title: str) -> int:
+        """Attach a JPEG to a fact the way FTB 8 does (media item, thumbnails, connection).
+
+        Files land in the project's Photos folder as P<id>_<w>_<h>.jpg plus 256/128 px
+        thumbnails P<id>_AUX_<w>_<h>.jpg; they are written on commit.
+        """
+        table, key = self._fact_table(kind)
+        token = self._one(f"SELECT token_on_item_id FROM {table} WHERE {key}=?", (fact_id,))[0]
+        item_type = 3 if kind == "individual" else 4
+        if token is None:
+            token = (
+                self.db.execute("SELECT max(token_on_item_id) FROM token_on_item").fetchone()[0] + 1
+            )
+            self.db.execute(
+                "INSERT INTO token_on_item (token_on_item_id, entity_id, item_type) VALUES (?,?,?)",
+                (token, fact_id, item_type),
+            )
+            self.db.execute(
+                f"UPDATE {table} SET token_on_item_id=? WHERE {key}=?", (token, fact_id)
+            )
+        data = Path(image_path).read_bytes()
+        with Image.open(image_path) as source:
+            image = source.convert("RGB")
+        if not data.startswith(b"\xff\xd8"):
+            raise EditError(f"{image_path} is not a JPEG")
+        media_id = (
+            self.db.execute(
+                "SELECT max(media_item_id) FROM media_item_main_data WHERE media_item_id < 500000"
+            ).fetchone()[0]
+            + 1
+        )
+        place_id = self.db.execute("INSERT INTO places_main_data DEFAULT VALUES").lastrowid
+        self.db.execute(
+            "INSERT INTO media_item_main_data (media_item_id, place_id, guid, date, sorted_date, "
+            "lower_bound_search_date, upper_bound_search_date, item_type, import_url, "
+            "is_privatized, is_scanned_document, is_hide_face_detection, file_size, file_crc, "
+            "is_deleted_online, "
+            "pending_download, file, parent_photo_id, photo_file_last_modified, "
+            "reverse_photo_file_last_modified, photo_file_id, delete_flag, token_on_item_id) "
+            "VALUES (?,?,?,'',?,?,?,1,'',0,0,0,?,?,0,0,'',0,0,0,-1,0,NULL)",
+            (
+                media_id,
+                place_id,
+                uuid.uuid4().hex,
+                UNDATED,
+                UNDATED,
+                UNDATED,
+                len(data),
+                zlib.crc32(data) ^ 0xFFFFFFFF,
+            ),
+        )
+        self.db.execute(
+            "INSERT INTO media_item_lang_data (media_item_id, data_language, title, description) "
+            "VALUES (?,0,?,'')",
+            (media_id, title),
+        )
+        photos = self.project.parent.parent / "Photos"
+        w, h = image.size
+        self._files.append((data, photos / f"P{media_id}_{w}_{h}.jpg"))
+        self.db.execute(
+            "INSERT INTO media_item_auxiliary_images (media_item_id, width, height, extension, "
+            "item_type) VALUES (?,?,?,'jpg',1)",
+            (media_id, w, h),
+        )
+        for side in (256, 128):
+            scale = side / max(w, h)
+            thumb = image.resize((max(1, round(w * scale)), max(1, round(h * scale))))
+            tw, th = thumb.size
+            self._files.append((thumb, photos / f"P{media_id}_AUX_{tw}_{th}.jpg"))
+            self.db.execute(
+                "INSERT INTO media_item_auxiliary_images (media_item_id, width, height, extension, "
+                "item_type) VALUES (?,?,?,'jpg',1)",
+                (media_id, tw, th),
+            )
+        self.db.execute(
+            "INSERT INTO media_item_to_item_connection (media_item_id, guid, delete_flag, "
+            "token_entity_id, token_item_type, external_token_on_item_id) VALUES (?,?,0,?,?,?)",
+            (media_id, uuid.uuid4().hex, fact_id, item_type, token),
+        )
+        self.touched.update(self._people_of_fact(kind, fact_id))
+        self.log.append(f"{kind} fact {fact_id}: attached media {media_id} '{title}'")
+        return media_id
+
+    # -- finish
+    def commit(self, *, check_running: bool = True) -> Path:
+        now = int(time.time())
+        if self.touched:
+            self.db.executemany(
+                "UPDATE individual_main_data SET last_update=? WHERE individual_id=?",
+                [(now, pid) for pid in self.touched],
+            )
+        self.db.execute(
+            "UPDATE project_parameters SET value=? WHERE category='project_general_settings' "
+            "AND name='project_change_timestamp'",
+            (str(now),),
+        )
+        self.db.commit()
+        if self.db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise EditError("integrity_check failed on the working copy")
+        if self.db.execute("PRAGMA foreign_key_check").fetchall():
+            raise EditError("foreign_key_check failed on the working copy")
+        self.db.close()
+        if check_running and ftb_running():
+            raise EditError(
+                "Family Tree Builder is running; close it and retry (working copy kept at "
+                f"{self.work})"
+            )
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        backup = self.backup_dir / f"{self.project.stem}-{time.strftime('%Y%m%d-%H%M%S')}.ftb"
+        shutil.copy2(self.project, backup)
+        shutil.copyfile(self.work, self.project)
+        for content, target in self._files:
+            if isinstance(content, bytes):
+                target.write_bytes(content)
+            else:
+                content.save(target, "JPEG", quality=90)
+        return backup
+
+    def rollback(self) -> None:
+        self.db.rollback()
+        self.db.close()
+        self.work.unlink(missing_ok=True)

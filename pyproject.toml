@@ -24,6 +24,7 @@ classifiers = [
 dependencies = [
     "ged4py>=0.5",
     "mcp>=2.0.0",
+    "pillow>=11.0",
     "uvicorn>=0.52.3",
 ]
 

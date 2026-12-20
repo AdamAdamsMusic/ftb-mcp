@@ -1,0 +1,157 @@
+"""Write support: date encoding must match what Family Tree Builder writes, and session edits
+must be readable back through the normal read path."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from ftb_mcp import decode, edit
+from tests.conftest import SAMPLE
+
+LIVE = Path(os.environ.get("FTB_LIVE_TREE", "/home/manzark/tools/ftb-mcp/data/Rodzina.ftb"))
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("3 SEP 1787", (17870903, 17870903, 17870903)),
+        ("1952", (19520000, 19520000, 19520000)),
+        ("ABT 1986", (19860000, 19860000, 19860000)),
+        ("BEF 1930", (19299999, -99999999, 19300000)),
+        ("AFT 1904", (19040001, 19040000, 99999999)),
+        ("mar 1900", (19000300, 19000300, 19000300)),
+    ],
+)
+def test_encode_date_sort_values(text: str, expected: tuple[int, int, int]) -> None:
+    blob, *values = edit.encode_date(text)
+    assert tuple(values) == expected
+    assert decode.pb_text(blob, (1,)) == " ".join(text.upper().split())
+
+
+@pytest.mark.parametrize("bad", ["17 paź 1811", "BET 1800 AND 1810", "lato 1947", "?-?"])
+def test_encode_date_rejects_free_text(bad: str) -> None:
+    with pytest.raises(edit.EditError):
+        edit.encode_date(bad)
+
+
+@pytest.mark.skipif(not LIVE.exists(), reason="live tree not present")
+def test_encode_date_reproduces_every_simple_ftb_date() -> None:
+    """Every single-date blob FTB wrote must be byte-identical to our encoding."""
+    con = sqlite3.connect(f"file:{LIVE}?mode=ro", uri=True)
+    con.text_factory = bytes
+    checked = 0
+    for table in ("individual_fact_main_data", "family_fact_main_data"):
+        for blob, s, lo, hi in con.execute(
+            "SELECT CAST(date AS BLOB), sorted_date, lower_bound_search_date, "
+            f"upper_bound_search_date FROM {table} WHERE length(date) > 0"
+        ):
+            text = decode.pb_text(blob, (1,))
+            try:
+                ours = edit.encode_date(text)
+            except edit.EditError:
+                continue  # ranges and free text are out of scope
+            assert ours == (blob, s, lo, hi), text
+            checked += 1
+    assert checked > 1000
+
+
+def _session(tmp_path: Path) -> edit.Session:
+    project = tmp_path / "tree.ftb"
+    shutil.copyfile(SAMPLE, project)
+    return edit.Session(project, tmp_path / "backups")
+
+
+def test_session_edits_read_back(tmp_path: Path) -> None:
+    s = _session(tmp_path)
+    person = s.db.execute("SELECT individual_id FROM individual_main_data LIMIT 1").fetchone()[0]
+    fact = s.add_individual_fact(
+        person, "BAPM", "3 SEP 1787", "Serniki, par. Serniki", "akt 239-1787-Serniki"
+    )
+    backup = s.commit(check_running=False)
+    assert backup.exists()
+    con = sqlite3.connect(s.project)
+    con.text_factory = bytes
+    blob, sorted_date = con.execute(
+        "SELECT CAST(date AS BLOB), sorted_date FROM individual_fact_main_data "
+        "WHERE individual_fact_id=?",
+        (fact,),
+    ).fetchone()
+    assert decode.pb_text(blob, (1,)) == "3 SEP 1787" and sorted_date == 17870903
+    assert (
+        con.execute(
+            "SELECT typeof(date) FROM individual_fact_main_data WHERE individual_fact_id=?", (fact,)
+        ).fetchone()[0]
+        == b"text"
+    )
+    assert (
+        con.execute(
+            "SELECT header FROM individual_fact_lang_data WHERE individual_fact_id=?", (fact,)
+        ).fetchone()[0]
+        == b"akt 239-1787-Serniki"
+    )
+
+
+def test_set_date_none_clears(tmp_path: Path) -> None:
+    s = _session(tmp_path)
+    fact = s.db.execute(
+        "SELECT individual_fact_id FROM individual_fact_main_data WHERE length(date)>0"
+    ).fetchone()[0]
+    s.set_date("individual", fact, None)
+    row = s.db.execute(
+        "SELECT date, sorted_date FROM individual_fact_main_data WHERE individual_fact_id=?",
+        (fact,),
+    ).fetchone()
+    assert row == ("", edit.UNDATED)
+    s.rollback()
+
+
+def test_replace_spouse_requires_existing_link(tmp_path: Path) -> None:
+    s = _session(tmp_path)
+    with pytest.raises(edit.EditError):
+        s.replace_spouse(999999, 1, 2)
+    s.rollback()
+
+
+@pytest.mark.skipif(not LIVE.exists(), reason="live tree not present")
+def test_attach_image_writes_rows_and_files(tmp_path: Path) -> None:
+    from PIL import Image
+
+    (tmp_path / "Database").mkdir()
+    (tmp_path / "Photos").mkdir()
+    project = tmp_path / "Database" / "tree.ftb"
+    shutil.copyfile(LIVE, project)  # the small fixture has no media thumbnail table
+    scan = tmp_path / "scan.jpg"
+    Image.new("RGB", (1000, 600), "white").save(scan, "JPEG")
+    s = edit.Session(project, tmp_path / "backups")
+    fact = s.db.execute(
+        "SELECT individual_fact_id FROM individual_fact_main_data LIMIT 1"
+    ).fetchone()[0]
+    media = s.attach_image("individual", fact, scan, "1895 - U - Test")
+    s.commit(check_running=False)
+    names = sorted(p.name for p in (tmp_path / "Photos").iterdir())
+    assert names == [
+        f"P{media}_1000_600.jpg",
+        f"P{media}_AUX_128_77.jpg",
+        f"P{media}_AUX_256_154.jpg",
+    ]
+    data = scan.read_bytes()
+    assert (tmp_path / "Photos" / names[0]).read_bytes() == data
+    con = sqlite3.connect(project)
+    size, crc = con.execute(
+        "SELECT file_size, file_crc FROM media_item_main_data WHERE media_item_id=?", (media,)
+    ).fetchone()
+    # FTB declares both columns varchar and stores decimal text
+    assert (size, crc) == (str(len(data)), str(__import__("zlib").crc32(data) ^ 0xFFFFFFFF))
+    token = con.execute(
+        "SELECT token_on_item_id FROM individual_fact_main_data WHERE individual_fact_id=?", (fact,)
+    ).fetchone()[0]
+    assert con.execute(
+        "SELECT token_entity_id, token_item_type, external_token_on_item_id "
+        "FROM media_item_to_item_connection WHERE media_item_id=?",
+        (media,),
+    ).fetchone() == (fact, 3, token)

@@ -155,3 +155,26 @@ def test_attach_image_writes_rows_and_files(tmp_path: Path) -> None:
         "FROM media_item_to_item_connection WHERE media_item_id=?",
         (media,),
     ).fetchone() == (fact, 3, token)
+
+
+def test_session_sees_uncheckpointed_wal_writes(tmp_path: Path) -> None:
+    """FTB keeps the tree in WAL mode; a plain file copy would miss committed WAL frames."""
+    project = tmp_path / "tree.ftb"
+    shutil.copyfile(SAMPLE, project)
+    holder = sqlite3.connect(project)
+    holder.execute("PRAGMA journal_mode=WAL")
+    holder.execute("PRAGMA wal_autocheckpoint=0")
+    fact = holder.execute(
+        "SELECT individual_fact_id FROM individual_fact_lang_data LIMIT 1"
+    ).fetchone()[0]
+    holder.execute(
+        "UPDATE individual_fact_lang_data SET header='from wal' WHERE individual_fact_id=?", (fact,)
+    )
+    holder.commit()
+    s = edit.Session(project, tmp_path / "backups")
+    seen = s.db.execute(
+        "SELECT header FROM individual_fact_lang_data WHERE individual_fact_id=?", (fact,)
+    ).fetchone()[0]
+    s.rollback()
+    holder.close()
+    assert seen == "from wal"

@@ -23,9 +23,9 @@ Format facts this module relies on (all verified against a 4,261-person tree):
 from __future__ import annotations
 
 import re
-import shutil
 import sqlite3
 import subprocess
+import tempfile
 import time
 import uuid
 import zlib
@@ -120,6 +120,20 @@ def encode_date(text: str) -> tuple[bytes, int, int, int]:
     return _field(1, text.encode()) + _field(4, struct), sorted_, lower, upper
 
 
+def _sqlite_copy(source: Path, target: Path) -> None:
+    """Copy a database through SQLite so pending WAL frames are included and the target's
+    own WAL is updated and checkpointed (FTB keeps its .ftb in WAL mode; overwriting only the
+    main file could let a leftover -wal replay stale pages over the edit)."""
+    src = sqlite3.connect(source)
+    dst = sqlite3.connect(target)
+    try:
+        src.backup(dst)
+        dst.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        dst.close()
+        src.close()
+
+
 # ------------------------------------------------------------------ session
 
 
@@ -157,8 +171,8 @@ class Session:
 
     def __post_init__(self) -> None:
         self.project = Path(self.project)
-        self.work = Path("/tmp") / f"ftb-edit-{int(time.time())}.ftb"
-        shutil.copyfile(self.project, self.work)
+        self.work = Path(tempfile.mkdtemp(prefix="ftb-edit-")) / self.project.name
+        _sqlite_copy(self.project, self.work)  # reads committed WAL frames, unlike a file copy
         self.db = sqlite3.connect(self.work)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("BEGIN")
@@ -423,8 +437,8 @@ class Session:
             )
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         backup = self.backup_dir / f"{self.project.stem}-{time.strftime('%Y%m%d-%H%M%S')}.ftb"
-        shutil.copy2(self.project, backup)
-        shutil.copyfile(self.work, self.project)
+        _sqlite_copy(self.project, backup)
+        _sqlite_copy(self.work, self.project)
         for content, target in self._files:
             if isinstance(content, bytes):
                 target.write_bytes(content)

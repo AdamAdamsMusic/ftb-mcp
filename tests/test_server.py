@@ -58,6 +58,7 @@ async def test_every_tool_is_registered():
         "get_citations",
         "get_media_metadata",
         "get_statistics",
+        "check_consistency",
     }
 
 
@@ -141,6 +142,7 @@ async def test_all_read_tools_return_serialisable_results():
         ("get_citations", {"person_id": person_id}),
         ("get_media_metadata", {"limit": 3}),
         ("get_statistics", {}),
+        ("check_consistency", {"limit": 5}),
     ]
     if family_id is not None:
         calls.append(("get_family", {"family_id": family_id}))

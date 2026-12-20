@@ -160,18 +160,19 @@ def test_bounds_reach_norm_date_as_year_from_and_year_to():
 def test_known_language_reuses_the_ftb_number():
     assert register_language("Czech") == 20
     assert register_language("English") == 0
+    assert register_language("Polish") == 16
 
 
 def test_unknown_language_is_registered_rather_than_guessed():
     from ftb_mcp.schema import LANGUAGE_CODES, LANGUAGE_NAMES, SYNTHETIC_LANGUAGE_BASE
 
-    number = register_language("Polish")
+    number = register_language("Hungarian")
     assert number >= SYNTHETIC_LANGUAGE_BASE
-    assert LANGUAGE_CODES[number] == "pl"
-    assert LANGUAGE_NAMES[number] == "Polish"
+    assert LANGUAGE_CODES[number] == "hu"
+    assert LANGUAGE_NAMES[number] == "Hungarian"
     # Stays under 256: data_language is a TINYINT and project_languages is a byte string.
     assert number < 256
-    assert register_language("Polish") == number
+    assert register_language("Hungarian") == number
 
 
 # ------------------------------------------------------------------------- importer
@@ -630,7 +631,7 @@ async def test_opening_a_second_tree_replaces_index_and_closes_the_old_database(
 
 @pytest.mark.anyio
 async def test_every_tool_works_against_a_gedcom_file(gedcom_server):
-    """Smoke-call all 17 tools and confirm each payload survives JSON round-tripping."""
+    """Smoke-call every tool and confirm each payload survives JSON round-tripping."""
     match = await call("search_persons", last_name="Herda", limit=1)
     person_id = match["results"][0]["person_id"]
 
@@ -659,6 +660,7 @@ async def test_every_tool_works_against_a_gedcom_file(gedcom_server):
         ("get_citations", {"person_id": person_id}),
         ("get_media_metadata", {"limit": 3}),
         ("get_statistics", {}),
+        ("check_consistency", {"limit": 5}),
     ]
     assert len(calls) == len(await server.mcp.list_tools())
 

@@ -545,8 +545,10 @@ def search_sources(
     ]
 
 
-def search_notes(db: FtbDatabase, lang: int, query: str, limit: int) -> list[dict[str, Any]]:
-    """Free-text search across note bodies.
+def search_notes(
+    db: FtbDatabase, lang: int, query: str, limit: int, offset: int = 0
+) -> list[dict[str, Any]]:
+    """Free-text search across note bodies, returning one page of matches.
 
     Matches the stored HTML, so a query can miss text that only appears once entities
     are resolved. Results always return cleaned text.
@@ -568,10 +570,12 @@ def search_notes(db: FtbDatabase, lang: int, query: str, limit: int) -> list[dic
     LEFT JOIN token_on_item t ON t.token_on_item_id = c.external_token_on_item_id
     WHERE n.delete_flag = 0 AND l.note_text LIKE :q
     ORDER BY n.note_id
-    LIMIT :limit
+    LIMIT :limit OFFSET :offset
     """
     results = []
-    for row in db.query(sql, {"lang": lang, "q": f"%{query}%", "limit": limit}):
+    for row in db.query(
+        sql, {"lang": lang, "q": f"%{query}%", "limit": limit, "offset": max(0, offset)}
+    ):
         results.append(
             {
                 "note_id": row["note_id"],
@@ -594,42 +598,100 @@ def search_notes(db: FtbDatabase, lang: int, query: str, limit: int) -> list[dic
     return results
 
 
+def count_notes(db: FtbDatabase, lang: int, query: str) -> int:
+    """Count note search matches, including distinct attachment rows."""
+    sql = f"""
+    WITH lang AS (
+        SELECT note_id, note_text, data_language,
+               ROW_NUMBER() OVER (
+                   PARTITION BY note_id ORDER BY {LANG_RANK.format(col="data_language")}
+               ) AS rn
+        FROM note_lang_data
+    )
+    SELECT COUNT(*)
+    FROM note_main_data n
+    JOIN lang l ON l.note_id = n.note_id AND l.rn = 1
+    LEFT JOIN note_to_item_connection c
+           ON c.note_id = n.note_id AND c.delete_flag = 0
+    LEFT JOIN token_on_item t ON t.token_on_item_id = c.external_token_on_item_id
+    WHERE n.delete_flag = 0 AND l.note_text LIKE :q
+    """
+    return int(db.scalar(sql, {"lang": lang, "q": f"%{query}%"}) or 0)
+
+
 # ---------------------------------------------------------------------------- places
 
 
 def search_places(
     db: FtbDatabase, lang: int, query: str | None, limit: int
 ) -> list[dict[str, Any]]:
-    """Places with a count of how many events happened there."""
+    """Places with event counts grouped by their trimmed, preferred-language text."""
     params: dict[str, Any] = {"lang": lang, "limit": limit}
     where = "p.rn = 1 AND TRIM(COALESCE(p.place, '')) <> ''"
     if query:
-        where += " AND p.place LIKE :q"
+        where += " AND TRIM(p.place) LIKE :q"
         params["q"] = f"%{query}%"
 
     sql = f"""
-    WITH {PLACES_CTE}
-    SELECT p.place_id, p.place, p.data_language AS text_language,
-           (SELECT COUNT(*) FROM individual_fact_main_data f
-             {LIVE_INDIVIDUAL_JOIN}
-             WHERE f.place_id = p.place_id AND f.delete_flag = 0) AS individual_event_count,
-           (SELECT COUNT(*) FROM family_fact_main_data f
-             {LIVE_FAMILY_JOIN}
-             WHERE f.place_id = p.place_id AND f.delete_flag = 0) AS family_event_count
-    FROM places p
-    WHERE {where}
-    ORDER BY (individual_event_count + family_event_count) DESC, p.place
+    WITH {PLACES_CTE},
+    place_event_counts AS (
+        SELECT place_id, SUM(event_count) AS event_count
+        FROM (
+            SELECT f.place_id, COUNT(*) AS event_count
+            FROM individual_fact_main_data f
+            {LIVE_INDIVIDUAL_JOIN}
+            WHERE f.place_id IS NOT NULL AND f.delete_flag = 0
+            GROUP BY f.place_id
+            UNION ALL
+            SELECT f.place_id, COUNT(*) AS event_count
+            FROM family_fact_main_data f
+            {LIVE_FAMILY_JOIN}
+            WHERE f.place_id IS NOT NULL AND f.delete_flag = 0
+            GROUP BY f.place_id
+        )
+        GROUP BY place_id
+    ),
+    named_places AS (
+        SELECT p.place_id, TRIM(p.place) AS place, p.data_language,
+               CASE p.data_language WHEN :lang THEN 0 WHEN 20 THEN 1
+                    WHEN 0 THEN 2 ELSE 3 END AS language_rank,
+               COALESCE(c.event_count, 0) AS event_count
+        FROM places p
+        LEFT JOIN place_event_counts c ON c.place_id = p.place_id
+        WHERE {where}
+    ),
+    grouped_places AS (
+        SELECT place, SUM(event_count) AS event_count, COUNT(*) AS place_id_count
+        FROM named_places
+        GROUP BY place
+    )
+    SELECT g.place, g.event_count, g.place_id_count,
+           (SELECT np.place_id FROM named_places np
+            WHERE np.place = g.place ORDER BY np.place_id LIMIT 1) AS place_id,
+           (SELECT np.data_language FROM named_places np
+            WHERE np.place = g.place ORDER BY np.language_rank, np.place_id LIMIT 1)
+               AS text_language,
+           (SELECT GROUP_CONCAT(sorted.place_id, ',')
+            FROM (
+                SELECT np.place_id FROM named_places np
+                WHERE np.place = g.place ORDER BY np.place_id LIMIT 20
+            ) AS sorted) AS place_ids
+    FROM grouped_places g
+    ORDER BY g.event_count DESC, g.place
     LIMIT :limit
     """
     return [
         {
+            # Retain the single-id key for existing callers; place_ids is authoritative
+            # when multiple ids have the same displayed name.
             "place_id": row["place_id"],
             "place": row["place"],
-            "event_count": row["individual_event_count"] + row["family_event_count"],
+            "event_count": row["event_count"],
+            "place_ids": [int(place_id) for place_id in row["place_ids"].split(",")],
+            "place_id_count": row["place_id_count"],
             "language": language_code(row["text_language"]),
         }
         for row in db.query(sql, params)
-        if row["place"]
     ]
 
 

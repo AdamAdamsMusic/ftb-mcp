@@ -12,7 +12,7 @@ contains both the server and — in [Format notes](#format-notes) — the result
 engineering the schema against a real 1864-person tree.
 
 The FTB schema is also the server's internal representation: a GEDCOM file is imported
-into an in-memory database of that shape, so all 17 tools work identically against
+into an in-memory database of that shape, so all 18 tools work identically against
 either source. See [GEDCOM support](#gedcom-support).
 
 ## Install
@@ -62,8 +62,8 @@ claude mcp add --transport http ftb http://127.0.0.1:8000/mcp
 | `get_tree_info` | Tree name, source application, languages, entity counts, year span |
 | `search_persons` | Search by name, gender, life dates, living status; paginated |
 | `list_surnames` | Surname frequency with birth-year span |
-| `search_places` | Places ranked by event count |
-| `search_notes` | Full-text search over research notes |
+| `search_places` | Places ranked by event count, grouped by place text |
+| `search_notes` | Full-text search over research notes; paginated |
 
 **Person detail**
 
@@ -91,8 +91,9 @@ claude mcp add --transport http ftb http://127.0.0.1:8000/mcp
 | `get_citations` | Citations for a person or from a source |
 | `get_media_metadata` | Title, description, date, place — **text only** |
 | `get_statistics` | Demographics, lifespans, names, places, research completeness |
+| `check_consistency` | MyHeritage-style consistency check: impossible dates, duplicate facts, same-named siblings, spelling variants (Polish surname gender forms excluded); filter by check id or person |
 
-Every text-returning tool accepts an optional `language` (`cs`, `en`, or an FTB language
+Every text-returning tool accepts an optional `language` (`cs`, `en`, `pl`, or an FTB language
 number). Text falls back through *requested → Czech → English → any*, and results report
 the language actually used when it differs from the one requested.
 
@@ -260,10 +261,15 @@ field 1 = bytes `[0, 20]`, the list of language codes in use.
 | Code | Language |
 |---|---|
 | 0 | English |
+| 16 | Polish |
 | 20 | Czech |
 
 Text rows exist per language and are frequently missing for one of them, so any read
 needs a fallback chain.
+
+FTB 8 can store one `places_main_data` row per event even when the place text repeats
+(a 4,257-person Polish tree has 8,849 place rows for 953 distinct strings), so place
+rankings group facts by the place text rather than by `place_id`.
 
 ### Polymorphic references
 

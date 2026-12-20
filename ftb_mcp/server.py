@@ -12,13 +12,14 @@ import argparse
 import logging
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from . import queries
+from . import consistency, queries
 from .db import FtbDatabase, FtbDatabaseError
 from .gedcom_import import open_gedcom
 from .graph import TreeIndex
@@ -64,6 +65,7 @@ class _State:
         self.db: FtbDatabase | None = None
         self.default_lang: int = 20
         self._indexes: dict[int, TreeIndex] = {}
+        self._lock = threading.RLock()
 
     def open(self, path: str, language: str | None, gedcom: bool | None = None) -> None:
         """Open a tree.
@@ -71,35 +73,41 @@ class _State:
         ``gedcom`` forces the loader; left unset, a ``.ged``/``.gedcom`` extension
         selects the GEDCOM importer and anything else is opened as an .ftb file.
         """
-        if gedcom is None:
-            gedcom = Path(path).suffix.lower() in GEDCOM_SUFFIXES
-        opened = open_gedcom(path) if gedcom else FtbDatabase(path)
+        with self._lock:
+            if gedcom is None:
+                gedcom = Path(path).suffix.lower() in GEDCOM_SUFFIXES
+            opened = open_gedcom(path) if gedcom else FtbDatabase(path)
 
-        # Only replace the current tree once the new one has opened successfully, and
-        # release the old connection rather than leaving it to the garbage collector.
-        if self.db is not None:
-            self.db.close()
-        self.db = opened
-        # Indexes belong to the file they were built from; a reopen must not serve
-        # people from the previous tree.
-        self._indexes.clear()
-        self.default_lang = queries.resolve_language(self.db, language)
+            # Only replace the current tree once the new one has opened successfully, and
+            # release the old connection rather than leaving it to the garbage collector.
+            if self.db is not None:
+                self.db.close()
+            self.db = opened
+            # Indexes belong to the file they were built from; a reopen must not serve
+            # people from the previous tree.
+            self._indexes.clear()
+            self.default_lang = queries.resolve_language(self.db, language)
 
     def database(self) -> FtbDatabase:
-        if self.db is None:
-            raise ToolError("No tree is open. Start the server with --db-path or --gedcom-path.")
-        return self.db
+        with self._lock:
+            if self.db is None:
+                raise ToolError(
+                    "No tree is open. Start the server with --db-path or --gedcom-path."
+                )
+            return self.db
 
     def lang(self, requested: str | None) -> int:
-        if not requested:
-            return self.default_lang
-        return queries.resolve_language(self.database(), requested)
+        with self._lock:
+            if not requested:
+                return self.default_lang
+            return queries.resolve_language(self.database(), requested)
 
     def index(self, lang: int) -> TreeIndex:
         """Index for a language, built on first use and cached."""
-        if lang not in self._indexes:
-            self._indexes[lang] = TreeIndex(self.database(), lang)
-        return self._indexes[lang]
+        with self._lock:
+            if lang not in self._indexes:
+                self._indexes[lang] = TreeIndex(self.database(), lang)
+            return self._indexes[lang]
 
 
 state = _State()
@@ -228,13 +236,25 @@ def search_places(
     description=(
         "Full-text search across research notes attached to people and events. Notes "
         "are stored as HTML and returned as clean plain text. Pass an empty query to "
-        "browse all notes."
+        "browse all notes. Use offset to page through larger result sets."
     )
 )
-def search_notes(query: str = "", limit: int = 25, language: str | None = None) -> dict[str, Any]:
+def search_notes(
+    query: str = "", limit: int = 25, offset: int = 0, language: str | None = None
+) -> dict[str, Any]:
     lang = state.lang(language)
-    results = queries.search_notes(state.database(), lang, query, _clamp(limit))
-    return {"returned": len(results), "results": results}
+    offset = max(0, offset)
+    db = state.database()
+    limit = _clamp(limit)
+    results = queries.search_notes(db, lang, query, limit, offset)
+    total_count = queries.count_notes(db, lang, query)
+    return {
+        "total_count": total_count,
+        "offset": offset,
+        "returned": len(results),
+        "has_more": offset + len(results) < total_count,
+        "results": results,
+    }
 
 
 # --------------------------------------------------------------------- person tools
@@ -598,6 +618,43 @@ def get_statistics(metrics: list[str] | None = None, language: str | None = None
     if "names" in chosen:
         result["names"] = state.index(lang).stats_names()
     return result
+
+
+@mcp.tool(
+    description=(
+        "Find inconsistencies in the tree like MyHeritage's Tree Consistency Checker: impossible "
+        "or unlikely dates (death before birth, child after a parent's death, parents too "
+        "young or old, marriage too young, siblings born too close, events before birth or "
+        "after death, implausibly old living people), duplicate birth/death facts, married "
+        "surnames entered as birth surnames, same-named siblings, disconnected people, "
+        "date-like places, double spaces, and surname/place spelling variants. Polish "
+        "feminine surname forms (-ska/-ski, -cka/-cki, -na/-ny) are not reported as spelling "
+        "variants. Filter with `checks` (ids in `counts_by_check`) and `person_id`."
+    )
+)
+def check_consistency(
+    checks: list[str] | None = None,
+    person_id: int | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    language: str | None = None,
+) -> dict[str, Any]:
+    lang = state.lang(language)
+    index = state.index(lang)
+    if person_id is not None:
+        _person_or_error(index, person_id)
+    try:
+        return consistency.check_consistency(
+            state.database(),
+            index,
+            lang,
+            checks=checks,
+            person_id=person_id,
+            limit=_clamp(limit, 50),
+            offset=max(0, int(offset)),
+        )
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 # ------------------------------------------------------------------------- entrypoint

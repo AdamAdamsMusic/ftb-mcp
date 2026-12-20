@@ -68,10 +68,11 @@ FAMILY_STATUS = {
     9: "life partners",
 }
 
-# project_parameters project_languages = [0, 20] for this file.
-LANGUAGE_CODES = {0: "en", 20: "cs"}
-LANGUAGE_NAMES = {0: "English", 20: "Czech"}
+# project_parameters project_languages uses FTB codes 0=en, 16=pl and 20=cs.
+LANGUAGE_CODES = {0: "en", 16: "pl", 20: "cs"}
+LANGUAGE_NAMES = {0: "English", 16: "Polish", 20: "Czech"}
 LANG_ENGLISH = 0
+LANG_POLISH = 16
 LANG_CZECH = 20
 
 # Order in which to look for text when the requested language has no row.

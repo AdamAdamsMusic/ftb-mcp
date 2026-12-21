@@ -987,8 +987,14 @@ def check_consistency(
     # Married surnames follow the recorded marriages: the last husband's surname in
     # married_surname, the earlier husbands' in former_name. Marriages are ordered by
     # marriage date, else by the first child's birth; a woman with an undated marriage is
-    # skipped. An empty married surname is reported only for a deceased woman born before
-    # 1900 (Adam's convention leaves it empty for modern women).
+    # skipped. Unions recorded as partnerships (status 'life partners', 'engaged' or the
+    # partner status 4 FTB uses for couples without a wedding) are not marriages. An empty
+    # married surname is reported only for a deceased woman born before 1900 (Adam's
+    # convention leaves it empty for modern women).
+    unions = {
+        row["family_id"]
+        for row in db.query("SELECT family_id FROM family_main_data WHERE status IN (1, 4, 9)", {})
+    }
     for woman_id, family_ids_of_woman in index.spouse_families.items():
         woman = index.people.get(woman_id)
         if woman is None or woman.gender != "F":
@@ -1000,6 +1006,8 @@ def check_consistency(
         marriages: list[tuple[date, str, int]] = []
         undated = False
         for fid in dict.fromkeys(family_ids_of_woman):
+            if fid in unions:
+                continue
             husbands = [
                 index.people[pid]
                 for pid in index.family_spouses.get(fid, [])

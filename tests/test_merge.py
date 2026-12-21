@@ -210,3 +210,53 @@ def test_merge_refuses_different_genders(project: Path) -> None:
     with pytest.raises(edit.EditError):
         s.merge_persons(KEEP, WIFE)
     s.rollback()
+
+
+def test_merge_families_after_merging_the_couple(project: Path) -> None:
+    con = sqlite3.connect(project)
+    # the duplicate family also lists child 5 (already in family 3) and child 99 (only here)
+    for child in (5, 99):
+        con.execute(
+            "INSERT INTO family_individual_connection (family_id, individual_id, "
+            "individual_role_type) VALUES (?,?,5)",
+            (DUP_FAMILY, child),
+        )
+    con.execute(
+        "INSERT INTO family_fact_main_data (family_fact_id, family_id, token, sorted_date, "
+        "lower_bound_search_date, upper_bound_search_date, date, is_current, guid) "
+        "VALUES (7001, ?, 'MARR', 17900000, 17900000, 17900000, '1790', 1, 'm')",
+        (DUP_FAMILY,),
+    )
+    con.commit()
+    con.close()
+
+    s = _session(project)
+    with pytest.raises(edit.EditError):  # couple differs until the people are merged
+        s.merge_families(3, DUP_FAMILY)
+    s.merge_persons(KEEP, DROP)
+    report = s.merge_families(3, DUP_FAMILY)
+    s.commit(check_running=False)
+
+    assert report["children_moved"] == [99] and report["children_already_linked"] == [5]
+    con = sqlite3.connect(project)
+    assert (
+        con.execute(
+            "SELECT count(*) FROM family_main_data WHERE family_id=?", (DUP_FAMILY,)
+        ).fetchone()[0]
+        == 0
+    )
+    children = sorted(
+        r[0]
+        for r in con.execute(
+            "SELECT individual_id FROM family_individual_connection WHERE family_id=3 "
+            "AND individual_role_type NOT IN (2,3)"
+        )
+    )
+    assert children.count(5) == 1 and 99 in children
+    assert (
+        con.execute(
+            "SELECT family_id FROM family_fact_main_data WHERE family_fact_id=7001"
+        ).fetchone()[0]
+        == 3
+    )
+    assert con.execute("PRAGMA foreign_key_check").fetchall() == []

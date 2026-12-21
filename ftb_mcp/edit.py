@@ -489,11 +489,17 @@ class Session:
                     return True
         return False
 
-    def _fact_state(self, fact_id: int) -> dict:
+    def _fact_cols(self, kind: str) -> tuple[str, str, str, str, int]:
+        """Main table, key, age column, cause-of-death column (or '') and token item type."""
+        if kind == "individual":
+            return "individual_fact_main_data", "individual_fact_id", "age", "cause_of_death", 3
+        return "family_fact_main_data", "family_fact_id", "spouse_age", "", 4
+
+    def _fact_state(self, fact_id: int, kind: str = "individual") -> dict:
+        table, key, age_col, cause_col, _ = self._fact_cols(kind)
         row = self._one(
-            "SELECT token, fact_type, age, CAST(date AS BLOB), place_id "
-            "FROM individual_fact_main_data "
-            "WHERE individual_fact_id=?",
+            f"SELECT token, fact_type, {age_col}, CAST(date AS BLOB), place_id FROM {table} "
+            f"WHERE {key}=?",
             (fact_id,),
         )
         places = (
@@ -508,11 +514,12 @@ class Session:
             if row[4] is not None
             else {}
         )
+        cause = f"CAST({cause_col} AS BLOB)" if cause_col else "NULL"
         langs = {
-            lang: (header or b"", cause or b"")
-            for lang, header, cause in self.db.execute(
-                "SELECT data_language, CAST(header AS BLOB), CAST(cause_of_death AS BLOB) "
-                "FROM individual_fact_lang_data WHERE individual_fact_id=?",
+            lang: (header or b"", cause_value or b"")
+            for lang, header, cause_value in self.db.execute(
+                f"SELECT data_language, CAST(header AS BLOB), {cause} "
+                f"FROM {kind}_fact_lang_data WHERE {key}=?",
                 (fact_id,),
             )
         }
@@ -526,9 +533,12 @@ class Session:
             "langs": langs,
         }
 
-    def _try_absorb_fact(self, keep_fact: int, drop_fact: int) -> str | None:
+    def _try_absorb_fact(
+        self, keep_fact: int, drop_fact: int, kind: str = "individual"
+    ) -> str | None:
         """Fold ``drop_fact`` into ``keep_fact`` when nothing would be lost; return why not."""
-        k, d = self._fact_state(keep_fact), self._fact_state(drop_fact)
+        table, key, age_col, cause_col, item_type = self._fact_cols(kind)
+        k, d = self._fact_state(keep_fact, kind), self._fact_state(drop_fact, kind)
         if (k["token"], k["type"]) != (d["token"], d["type"]):
             return "different event"
         if k["date"] != d["date"]:
@@ -558,50 +568,76 @@ class Session:
                     parts.append(kv + b"|" + dv)
             merged[lang] = (parts[0], parts[1])
         # nothing is lost: apply
+        lang_table = f"{kind}_fact_lang_data"
         for lang, (header, cause) in merged.items():
             if lang in k["langs"]:
                 self.db.execute(
-                    "UPDATE individual_fact_lang_data SET header=CAST(? AS TEXT), "
-                    "cause_of_death=CAST(? AS TEXT) WHERE individual_fact_id=? AND data_language=?",
-                    (header, cause, keep_fact, lang),
+                    f"UPDATE {lang_table} SET header=CAST(? AS TEXT) "
+                    f"WHERE {key}=? AND data_language=?",
+                    (header, keep_fact, lang),
                 )
             else:
                 self.db.execute(
-                    "INSERT INTO individual_fact_lang_data (individual_fact_id, data_language, "
-                    "header, cause_of_death) VALUES (?,?,CAST(? AS TEXT),CAST(? AS TEXT))",
-                    (keep_fact, lang, header, cause),
+                    f"INSERT INTO {lang_table} ({key}, data_language, header) "
+                    "VALUES (?,?,CAST(? AS TEXT))",
+                    (keep_fact, lang, header),
+                )
+            if cause_col:
+                self.db.execute(
+                    f"UPDATE {lang_table} SET {cause_col}=CAST(? AS TEXT) "
+                    f"WHERE {key}=? AND data_language=?",
+                    (cause, keep_fact, lang),
                 )
         if d["age"] and not k["age"]:
-            self.db.execute(
-                "UPDATE individual_fact_main_data SET age=? WHERE individual_fact_id=?",
-                (d["age"], keep_fact),
-            )
+            self.db.execute(f"UPDATE {table} SET {age_col}=? WHERE {key}=?", (d["age"], keep_fact))
         drop_place = d["place_id"]
         if d["places"] and not k["places"]:
             # hand the drop fact's place row to the keep fact
-            self.db.execute(
-                "UPDATE individual_fact_main_data SET place_id=? WHERE individual_fact_id=?",
-                (drop_place, keep_fact),
-            )
-            self.db.execute(
-                "UPDATE individual_fact_main_data SET place_id=NULL WHERE individual_fact_id=?",
-                (drop_fact,),
-            )
+            self.db.execute(f"UPDATE {table} SET place_id=? WHERE {key}=?", (drop_place, keep_fact))
+            self.db.execute(f"UPDATE {table} SET place_id=NULL WHERE {key}=?", (drop_fact,))
             if k["place_id"] is not None:
                 self.db.execute("DELETE FROM places_main_data WHERE place_id=?", (k["place_id"],))
             drop_place = None
-        tokens = self._tokens("individual_fact_main_data", "individual_fact_id", drop_fact, 3)
+        tokens = self._tokens(table, key, drop_fact, item_type)
         if self._has_refs(tokens):
-            target = self._main_token(
-                "individual_fact_main_data", "individual_fact_id", keep_fact, 3
-            )
-            self._move_refs(tokens, target, keep_fact, 3)
-        self.db.execute(
-            "DELETE FROM individual_fact_main_data WHERE individual_fact_id=?", (drop_fact,)
-        )
+            target = self._main_token(table, key, keep_fact, item_type)
+            self._move_refs(tokens, target, keep_fact, item_type)
+        self.db.execute(f"DELETE FROM {table} WHERE {key}=?", (drop_fact,))
         if drop_place is not None:
             self.db.execute("DELETE FROM places_main_data WHERE place_id=?", (drop_place,))
         return None
+
+    def _fold_or_move_facts(
+        self, kind: str, owner_col: str, keep: int, drop: int, report: dict
+    ) -> None:
+        table, key, *_ = self._fact_cols(kind)
+        keep_facts = [
+            r[0]
+            for r in self.db.execute(
+                f"SELECT {key} FROM {table} WHERE {owner_col}=? ORDER BY {key}", (keep,)
+            )
+        ]
+        for df, tag in self.db.execute(
+            f"SELECT {key}, token FROM {table} WHERE {owner_col}=? ORDER BY {key}", (drop,)
+        ).fetchall():
+            reasons = []
+            for kf in keep_facts:
+                why = self._try_absorb_fact(kf, df, kind)
+                if why is None:
+                    report["facts_folded"].append({"tag": tag, "fact": df, "into": kf})
+                    break
+                reasons.append(why)
+            else:
+                self.db.execute(f"UPDATE {table} SET {owner_col}=? WHERE {key}=?", (keep, df))
+                report["facts_moved"].append({"tag": tag, "fact": df})
+                if any(r != "different event" for r in reasons):
+                    report["conflicts"].append(
+                        {
+                            "tag": tag,
+                            "fact": df,
+                            "reason": sorted(set(reasons) - {"different event"}),
+                        }
+                    )
 
     def _name_rows(self, data_set: int) -> set[tuple]:
         return {
@@ -613,6 +649,20 @@ class Session:
                 (data_set,),
             )
         }
+
+    @staticmethod
+    def _names_covered(drop: set[tuple], keep: set[tuple]) -> bool:
+        """True when every language row of ``drop`` adds nothing to keep's row in that
+        language: same first and last name, other fields empty or contained in keep's text
+        (``Woźniak`` is covered by ``Woźniak pv Mazurek``)."""
+        by_lang = {row[0]: row for row in keep}
+        for row in drop:
+            other = by_lang.get(row[0])
+            if other is None or row[1:3] != other[1:3]:
+                return False
+            if any(d and d not in (k or "") for d, k in zip(row[3:], other[3:], strict=True)):
+                return False
+        return True
 
     def merge_persons(self, keep: int, drop: int) -> dict:
         """Merge person ``drop`` into ``keep`` and delete ``drop``, losing nothing.
@@ -675,7 +725,8 @@ class Session:
             refs = self._has_refs(
                 self._tokens("individual_data_set", "individual_data_set_id", ds, 5)
             )
-            if names in keep_names and not refs:
+            covered = any(self._names_covered(names, kept) for kept in keep_names)
+            if covered and not refs:
                 report["names_dropped_identical"].append(label)
                 continue
             self.db.execute(
@@ -685,41 +736,7 @@ class Session:
             report["names_added_as_alternate"].append(label)
 
         # facts
-        keep_facts = [
-            r[0]
-            for r in self.db.execute(
-                "SELECT individual_fact_id FROM individual_fact_main_data WHERE individual_id=? "
-                "ORDER BY individual_fact_id",
-                (keep,),
-            )
-        ]
-        for df, tag in self.db.execute(
-            "SELECT individual_fact_id, token FROM individual_fact_main_data WHERE individual_id=? "
-            "ORDER BY individual_fact_id",
-            (drop,),
-        ).fetchall():
-            reasons = []
-            for kf in keep_facts:
-                why = self._try_absorb_fact(kf, df)
-                if why is None:
-                    report["facts_folded"].append({"tag": tag, "fact": df, "into": kf})
-                    break
-                reasons.append(why)
-            else:
-                self.db.execute(
-                    "UPDATE individual_fact_main_data SET individual_id=? "
-                    "WHERE individual_fact_id=?",
-                    (keep, df),
-                )
-                report["facts_moved"].append({"tag": tag, "fact": df})
-                if any(r != "different event" for r in reasons):
-                    report["conflicts"].append(
-                        {
-                            "tag": tag,
-                            "fact": df,
-                            "reason": sorted(set(reasons) - {"different event"}),
-                        }
-                    )
+        self._fold_or_move_facts("individual", "individual_id", keep, drop, report)
 
         # person-level citations, notes, media
         tokens = self._tokens("individual_main_data", "individual_id", drop, 1)
@@ -728,16 +745,20 @@ class Session:
             report["person_refs_moved"] = self._move_refs(tokens, target, keep, 1)
 
         # family links
-        for cid, fam, role in self.db.execute(
-            "SELECT family_individual_connection_id, family_id, individual_role_type "
+        # only an active duplicate of an active link is removed; soft-deleted links move as-is
+        for cid, fam, role, deleted in self.db.execute(
+            "SELECT family_individual_connection_id, family_id, individual_role_type, delete_flag "
             "FROM family_individual_connection WHERE individual_id=?",
             (drop,),
         ).fetchall():
-            same = self.db.execute(
-                "SELECT 1 FROM family_individual_connection WHERE family_id=? AND individual_id=? "
-                "AND individual_role_type=? AND delete_flag=0",
-                (fam, keep, role),
-            ).fetchone()
+            same = (
+                not deleted
+                and self.db.execute(
+                    "SELECT 1 FROM family_individual_connection WHERE family_id=? "
+                    "AND individual_id=? AND individual_role_type=? AND delete_flag=0",
+                    (fam, keep, role),
+                ).fetchone()
+            )
             if same:
                 self.db.execute(
                     "DELETE FROM family_individual_connection "
@@ -792,14 +813,14 @@ class Session:
                     f"UPDATE {table} SET individual_id=? WHERE individual_id=?", (keep, drop)
                 )
 
-        # person fields: keep's values win, drop fills gaps (is_alive: 1 living, 2 deceased,
-        # 3 unknown; a recorded death wins)
+        # person fields: keep's values win, drop fills gaps (is_alive: 2 deceased, 3 living,
+        # FTB's default; a recorded death on either side wins)
         self.db.execute(
             "UPDATE individual_main_data SET gender=?, is_alive=?, research_completed=?, "
             "dna_test_results=? WHERE individual_id=?",
             (
                 pk[0] if pk[0] != "U" else pd[0],
-                2 if 2 in (pk[1], pd[1]) else 1 if 1 in (pk[1], pd[1]) else pk[1],
+                2 if 2 in (pk[1], pd[1]) else pk[1],
                 max(pk[2] or 0, pd[2] or 0),
                 pk[3] or pd[3] or "",
                 keep,
@@ -829,6 +850,122 @@ class Session:
         self.log.append(
             f"person {drop} merged into {keep}: {len(report['facts_folded'])} facts folded, "
             f"{len(report['facts_moved'])} moved, {len(report['links_moved'])} family links moved"
+        )
+        return report
+
+    def _spouses(self, family: int) -> set[int]:
+        return {
+            r[0]
+            for r in self.db.execute(
+                "SELECT individual_id FROM family_individual_connection WHERE family_id=? "
+                "AND delete_flag=0 AND individual_role_type IN (2,3)",
+                (family,),
+            )
+        }
+
+    def merge_families(self, keep: int, drop: int) -> dict:
+        """Merge family ``drop`` into ``keep`` when both record the same couple; delete ``drop``.
+
+        Children move (a child already in keep's family is not linked twice), marriage and other
+        family events fold or move like person facts, and citations, notes and media on the
+        family move to keep. A differing family status is reported, keep's is retained.
+        """
+        if keep == drop:
+            raise EditError("keep and drop are the same family")
+        sk = self._one("SELECT status FROM family_main_data WHERE family_id=?", (keep,))[0]
+        sd = self._one("SELECT status FROM family_main_data WHERE family_id=?", (drop,))[0]
+        couple = self._spouses(keep)
+        if not couple or couple != self._spouses(drop):
+            raise EditError(
+                f"families {keep} and {drop} do not record the same couple "
+                f"({sorted(couple)} vs {sorted(self._spouses(drop))}); merge the people first"
+            )
+        report: dict = {
+            "keep": keep,
+            "drop": drop,
+            "children_moved": [],
+            "children_already_linked": [],
+            "facts_folded": [],
+            "facts_moved": [],
+            "conflicts": [],
+            "family_refs_moved": {},
+            "status": {"keep": sk, "drop": sd} if sk != sd else None,
+        }
+        for cid, person, role, deleted in self.db.execute(
+            "SELECT family_individual_connection_id, individual_id, individual_role_type, "
+            "delete_flag FROM family_individual_connection WHERE family_id=?",
+            (drop,),
+        ).fetchall():
+            if role in (2, 3) and not deleted:
+                self.db.execute(
+                    "DELETE FROM family_individual_connection "
+                    "WHERE family_individual_connection_id=?",
+                    (cid,),
+                )
+                continue
+            already = (
+                not deleted
+                and self.db.execute(
+                    "SELECT 1 FROM family_individual_connection WHERE family_id=? "
+                    "AND individual_id=? AND delete_flag=0 AND individual_role_type NOT IN (2,3)",
+                    (keep, person),
+                ).fetchone()
+            )
+            if already:
+                self.db.execute(
+                    "DELETE FROM family_individual_connection "
+                    "WHERE family_individual_connection_id=?",
+                    (cid,),
+                )
+                report["children_already_linked"].append(person)
+            else:
+                self.db.execute(
+                    "UPDATE family_individual_connection SET family_id=? "
+                    "WHERE family_individual_connection_id=?",
+                    (keep, cid),
+                )
+                if role not in (2, 3):
+                    report["children_moved"].append(person)
+            self.touched.add(person)
+        if self._has_table("individual_family_connection_order"):
+            for oid, person, kind in self.db.execute(
+                "SELECT individual_family_connection_order_id, individual_id, "
+                "connection_order_type FROM individual_family_connection_order WHERE family_id=?",
+                (drop,),
+            ).fetchall():
+                if self.db.execute(
+                    "SELECT 1 FROM individual_family_connection_order WHERE family_id=? "
+                    "AND individual_id=? AND connection_order_type=?",
+                    (keep, person, kind),
+                ).fetchone():
+                    self.db.execute(
+                        "DELETE FROM individual_family_connection_order "
+                        "WHERE individual_family_connection_order_id=?",
+                        (oid,),
+                    )
+                else:
+                    self.db.execute(
+                        "UPDATE individual_family_connection_order SET family_id=? "
+                        "WHERE individual_family_connection_order_id=?",
+                        (keep, oid),
+                    )
+        self._fold_or_move_facts("family", "family_id", keep, drop, report)
+        tokens = self._tokens("family_main_data", "family_id", drop, 2)
+        if self._has_refs(tokens):
+            target = self._main_token("family_main_data", "family_id", keep, 2)
+            report["family_refs_moved"] = self._move_refs(tokens, target, keep, 2)
+        left = self.db.execute(
+            "SELECT (SELECT count(*) FROM family_fact_main_data WHERE family_id=?)"
+            " + (SELECT count(*) FROM family_individual_connection WHERE family_id=?)",
+            (drop, drop),
+        ).fetchone()[0]
+        if left:
+            raise EditError(f"family {drop} still has {left} events or links after merging")
+        self.db.execute("DELETE FROM family_main_data WHERE family_id=?", (drop,))
+        self.touched.update(couple)
+        self.log.append(
+            f"family {drop} merged into {keep}: {len(report['children_moved'])} children moved, "
+            f"{len(report['facts_folded'])} events folded, {len(report['facts_moved'])} moved"
         )
         return report
 

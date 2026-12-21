@@ -3,7 +3,7 @@
 Read-only by default: an .ftb file is opened with SQLite's ``mode=ro`` URI, a GEDCOM
 file is read once into an in-memory copy, and the read tools never write. When the
 server is started with ``--project`` pointing at a live .ftb file, the write tools
-``edit_tree`` and ``merge_persons`` are enabled: they preview by default, apply only
+``edit_tree`` and ``merge_records`` are enabled: they preview by default, apply only
 on request after an automatic backup, and refresh the server's read-only copy. Media
 tools return textual metadata only and never image bytes or file paths.
 """
@@ -49,7 +49,7 @@ mcp = MCPServer(
         "Access to a genealogy database exported from MyHeritage Family Tree Builder, "
         "either as an .ftb file or as GEDCOM. Read tools work against either source. "
         "When the server is started with --project pointing at the live .ftb file, "
-        "write tools edit_tree and merge_persons are enabled. Both default to a preview "
+        "write tools edit_tree and merge_records are enabled. Both default to a preview "
         "that changes nothing: always preview first, show the user the result, and pass "
         "apply=true only after the user confirms. MyHeritage Family Tree Builder must "
         "be closed to apply; every apply makes an automatic backup in the project's "
@@ -916,32 +916,62 @@ def edit_tree(operations: list[dict[str, Any]], apply: bool = False) -> dict[str
     return {"mode": "applied", "changes": changes, "backup": str(backup)}
 
 
+def _validate_merge_pairs(label: str, pairs: list[list[int]] | None) -> list[tuple[int, int]]:
+    if pairs is None:
+        return []
+    if not isinstance(pairs, list):
+        raise ToolError(f"{label} must be a list of [keep_id, drop_id] pairs")
+    result: list[tuple[int, int]] = []
+    for index, pair in enumerate(pairs):
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or not all(isinstance(value, int) and not isinstance(value, bool) for value in pair)
+        ):
+            raise ToolError(f"{label}[{index}] must be a pair [keep_id, drop_id] of two ints")
+        result.append((pair[0], pair[1]))
+    return result
+
+
 @mcp.tool(
     description=(
-        "Merge one duplicate person (drop_id) into another (keep_id) in the live Family "
-        "Tree Builder (.ftb) tree, folding equal names and facts and moving everything "
-        "else to the kept person, and return a report of folded, moved and conflicting "
-        "items. Preview first (apply=false, the default): nothing is written and the "
-        "report shows exactly what would be merged. Call again with apply=true only "
-        "after the user confirms. MyHeritage Family Tree Builder must be closed to "
-        "apply. Every apply makes an automatic backup in the project's Backup folder and "
-        "refreshes the server's read copy; changes reach MyHeritage on the next Family "
-        "Tree Builder sync."
+        "Merge duplicate people and duplicate families in the live Family Tree Builder "
+        "(.ftb) tree together in one step and one backup. Each item in persons and "
+        "families is a pair [keep_id, drop_id]; every person pair is merged first, in the "
+        "given order, then every family pair, folding equal names, facts and events and "
+        "moving everything else to the kept record. Merge the people of a duplicated "
+        "couple first and list the families that now record the same couple (the person "
+        "report lists them under duplicate_families) in families. Preview first (apply=false, "
+        "the default): nothing is written and the reports show exactly what would be "
+        "merged. Call again with apply=true only after the user confirms. MyHeritage "
+        "Family Tree Builder must be closed to apply. Every apply makes an automatic "
+        "backup in the project's Backup folder and refreshes the server's read copy; "
+        "changes reach MyHeritage on the next Family Tree Builder sync."
     )
 )
-def merge_persons(keep_id: int, drop_id: int, apply: bool = False) -> dict[str, Any]:
+def merge_records(
+    persons: list[list[int]] | None = None,
+    families: list[list[int]] | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    person_pairs = _validate_merge_pairs("persons", persons)
+    family_pairs = _validate_merge_pairs("families", families)
+    if not person_pairs and not family_pairs:
+        raise ToolError("provide at least one person or family pair to merge")
     project = _require_project()
     session = edit.Session(project, project.parent.parent / "Backup")
     done = False
     try:
         try:
-            report = session.merge_persons(keep_id, drop_id)
+            person_reports = [session.merge_persons(keep, drop) for keep, drop in person_pairs]
+            family_reports = [session.merge_families(keep, drop) for keep, drop in family_pairs]
             changes = list(session.log)
             if not apply:
                 running = edit.ftb_running()
                 result = {
                     "mode": "preview",
-                    "report": report,
+                    "persons": person_reports,
+                    "families": family_reports,
                     "changes": changes,
                     "ftb_running": running,
                 }
@@ -958,10 +988,10 @@ def merge_persons(keep_id: int, drop_id: int, apply: bool = False) -> dict[str, 
     _refresh_read_copy(project)
     return {
         "mode": "applied",
-        "report": report,
+        "persons": person_reports,
+        "families": family_reports,
         "changes": changes,
         "backup": str(backup),
-        "ftb_running": False,
     }
 
 
@@ -989,7 +1019,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--project",
         default=os.environ.get("FTB_PROJECT"),
         help="Path to the live .ftb file to edit (or set FTB_PROJECT). Write tools "
-        "edit_tree and merge_persons are enabled only when this is set; backups go in "
+        "edit_tree and merge_records are enabled only when this is set; backups go in "
         "the Backup folder next to its Database folder.",
     )
     parser.add_argument("--host", default=os.environ.get("FTB_HOST", "127.0.0.1"))

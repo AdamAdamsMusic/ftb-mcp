@@ -63,7 +63,7 @@ async def test_every_tool_is_registered():
         "get_fact",
         "list_recent_changes",
         "edit_tree",
-        "merge_persons",
+        "merge_records",
     }
 
 
@@ -123,7 +123,7 @@ async def test_invalid_include_is_rejected():
 async def test_write_tools_are_disabled_without_project():
     for name, arguments in (
         ("edit_tree", {"operations": []}),
-        ("merge_persons", {"keep_id": 1, "drop_id": 2}),
+        ("merge_records", {"persons": [[1, 2]]}),
     ):
         with pytest.raises(ToolError, match="writes disabled"):
             await call(name, **arguments)

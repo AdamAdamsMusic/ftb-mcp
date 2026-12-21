@@ -253,33 +253,53 @@ async def test_write_tools_require_a_project(write_tree):
     with pytest.raises(ToolError, match="writes disabled: start the server with --project"):
         await call("edit_tree", operations=[])
     with pytest.raises(ToolError, match="writes disabled: start the server with --project"):
-        await call("merge_persons", keep_id=1, drop_id=2)
+        await call("merge_records", persons=[[1, 2]])
 
 
 @pytest.mark.anyio
-async def test_merge_persons_preview_and_apply(write_tree):
+@pytest.mark.parametrize(
+    ("arguments", "match"),
+    [
+        ({}, "at least one"),
+        ({"persons": [], "families": []}, "at least one"),
+        ({"persons": [[1]]}, "two ints"),
+        ({"families": [[1, 2, 3]]}, "two ints"),
+    ],
+)
+async def test_merge_records_validates_pairs(write_tree, arguments, match):
+    project, _ = write_tree
+    before = project.read_bytes()
+    with pytest.raises(ToolError, match=match):
+        await call("merge_records", **arguments)
+    assert project.read_bytes() == before
+    assert backups_of(project) == []
+
+
+@pytest.mark.anyio
+async def test_merge_records_person_preview_and_apply(write_tree):
     if not hasattr(edit.Session, "merge_persons"):
         pytest.skip("Session.merge_persons is not implemented yet")
     project, _ = write_tree
     add_merge_tables(project)
     before_project = project.read_bytes()
 
-    preview = await call("merge_persons", keep_id=12, drop_id=14)
+    preview = await call("merge_records", persons=[[12, 14]])
 
     assert preview["mode"] == "preview"
     assert preview["ftb_running"] is False
-    assert preview["report"]["keep"] == 12
-    assert preview["report"]["drop"] == 14
+    assert preview["families"] == []
+    assert preview["persons"][0]["keep"] == 12
+    assert preview["persons"][0]["drop"] == 14
     assert preview["changes"]
     assert project.read_bytes() == before_project
     assert backups_of(project) == []
 
-    applied = await call("merge_persons", keep_id=12, drop_id=14, apply=True)
+    applied = await call("merge_records", persons=[[12, 14]], apply=True)
 
     assert applied["mode"] == "applied"
-    assert applied["report"]["keep"] == 12
+    assert applied["persons"][0]["keep"] == 12
     assert applied["changes"] == preview["changes"]
-    assert applied["ftb_running"] is False
+    assert "ftb_running" not in applied
     assert Path(applied["backup"]).exists()
     assert backups_of(project) == [Path(applied["backup"])]
     assert (
@@ -294,3 +314,73 @@ async def test_merge_persons_preview_and_apply(write_tree):
         )
         == 1
     )
+
+
+def add_duplicate_family(project: Path) -> None:
+    """Duplicate family 3 (spouses 3 and 4) with child 5 already linked and child 99 only here."""
+    con = sqlite3.connect(project)
+    try:
+        status = con.execute("SELECT status FROM family_main_data WHERE family_id=3").fetchone()[0]
+        con.execute(
+            "INSERT INTO family_main_data (family_id, status, guid) VALUES (901, ?, 'FAM0901')",
+            (status,),
+        )
+        for person, role in ((3, 2), (4, 3), (5, 5), (99, 5)):
+            con.execute(
+                "INSERT INTO family_individual_connection "
+                "(family_id, individual_id, individual_role_type) VALUES (901, ?, ?)",
+                (person, role),
+            )
+        con.commit()
+    finally:
+        con.close()
+
+
+@pytest.mark.anyio
+async def test_merge_records_family_preview_and_apply(write_tree):
+    if not hasattr(edit.Session, "merge_families"):
+        pytest.skip("Session.merge_families is not implemented yet")
+    project, _ = write_tree
+    add_merge_tables(project)
+    add_duplicate_family(project)
+    before_project = project.read_bytes()
+
+    preview = await call("merge_records", families=[[3, 901]])
+
+    assert preview["mode"] == "preview"
+    assert preview["ftb_running"] is False
+    assert preview["persons"] == []
+    assert preview["families"][0]["keep"] == 3
+    assert preview["families"][0]["drop"] == 901
+    assert preview["families"][0]["children_moved"] == [99]
+    assert preview["families"][0]["children_already_linked"] == [5]
+    assert preview["changes"]
+    assert project.read_bytes() == before_project
+    assert backups_of(project) == []
+
+    applied = await call("merge_records", families=[[3, 901]], apply=True)
+
+    assert applied["mode"] == "applied"
+    assert applied["families"][0]["keep"] == 3
+    assert applied["changes"] == preview["changes"]
+    assert "ftb_running" not in applied
+    assert Path(applied["backup"]).exists()
+    assert backups_of(project) == [Path(applied["backup"])]
+    assert (
+        server.state.database().scalar("SELECT COUNT(*) FROM family_main_data WHERE family_id=901")
+        == 0
+    )
+    children = server.state.database().query(
+        "SELECT individual_id FROM family_individual_connection WHERE family_id=3 "
+        "AND delete_flag=0 AND individual_role_type NOT IN (2,3)"
+    )
+    ids = sorted(row[0] for row in children)
+    assert ids.count(5) == 1 and 99 in ids
+    spouses = sorted(
+        row[0]
+        for row in server.state.database().query(
+            "SELECT individual_id FROM family_individual_connection WHERE family_id=3 "
+            "AND delete_flag=0 AND individual_role_type IN (2,3)"
+        )
+    )
+    assert spouses == [3, 4]

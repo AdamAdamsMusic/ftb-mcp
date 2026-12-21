@@ -50,7 +50,7 @@ Exactly one of `--db-path` / `--gedcom-path` is required.
 An `.ftb` file is opened with SQLite's `mode=ro` URI; a GEDCOM file is read once into
 memory. Without `--project`, no tool writes and there is no code path that can modify
 either file. `--project` names the live `.ftb` file the write tools edit; when it is
-omitted, `edit_tree` and `merge_persons` refuse with a "writes disabled" error. Backups
+omitted, `edit_tree` and `merge_records` refuse with a "writes disabled" error. Backups
 are written to the `Backup` folder next to the project's `Database` folder.
 
 ### Registering with Claude Code
@@ -66,7 +66,7 @@ claude mcp add --transport http ftb http://127.0.0.1:8000/mcp
 | Tool | Purpose |
 |---|---|
 | `edit_tree` | Apply a list of operations to the live `.ftb`: set or clear a fact date, set a place, replace/append a fact description, add an individual fact, replace a spouse link, or attach an image |
-| `merge_persons` | Merge a duplicate person (`drop_id`) into another (`keep_id`), folding equal names and facts and moving the rest, with a report |
+| `merge_records` | Merge duplicate people (`persons`) and/or duplicate families (`families`) together in one step and one backup; each pair is `[keep_id, drop_id]`, people merged first, folding equal names, facts and events and moving the rest, with reports |
 
 Both tools **preview first**: `apply=false` is the default and writes nothing. Show the
 preview to the user and call again with `apply=true` only after confirmation. MyHeritage

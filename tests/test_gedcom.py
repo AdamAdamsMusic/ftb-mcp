@@ -668,7 +668,7 @@ async def test_every_tool_works_against_a_gedcom_file(gedcom_server):
     ]
     write_calls = [
         ("edit_tree", {"operations": []}),
-        ("merge_persons", {"keep_id": person_id, "drop_id": person_id}),
+        ("merge_records", {"persons": [[person_id, person_id]]}),
     ]
     assert len(calls) + len(write_calls) == len(await server.mcp.list_tools())
 

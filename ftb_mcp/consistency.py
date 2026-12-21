@@ -1013,7 +1013,9 @@ def check_consistency(
             for surname in earlier
             if not any(_same_surname_or_gender_form(surname, word) for word in former_words if word)
         ]
-        if _same_surname_or_gender_form(woman.married_surname, last_surname) and not missing:
+        # a double-barrelled married surname ('Wysok-Kloc') counts when one part matches
+        parts = [woman.married_surname, *re.split(r"\s*-\s*", woman.married_surname)]
+        if any(_same_surname_or_gender_form(part, last_surname) for part in parts) and not missing:
             continue
         add(
             "married_surname_mismatch",

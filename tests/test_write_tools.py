@@ -384,3 +384,39 @@ async def test_merge_records_family_preview_and_apply(write_tree):
         )
     )
     assert spouses == [3, 4]
+
+
+@pytest.mark.anyio
+async def test_refs_chain_new_records_and_leave_free_text_alone(write_tree):
+    result = await call(
+        "edit_tree",
+        operations=[
+            {
+                "op": "add_person",
+                "first_name": "Justyna",
+                "last_name": "Małyska",
+                "gender": "F",
+                "ref": "j",
+            },
+            {
+                "op": "add_fact",
+                "person_id": "$j",
+                "tag": "BIRT",
+                "date": "26 SEP 1817",
+                "description": "$5 za metrykę",
+                "ref": "b",
+            },
+        ],
+    )
+    person, fact = result["created"]["j"], result["created"]["b"]
+    assert f"added person {person}: Justyna Małyska" in result["changes"]
+    assert any("description -> $5 za metrykę" in c for c in result["changes"])
+    assert f"person {person}: added BIRT fact {fact}" in result["changes"]
+
+
+@pytest.mark.anyio
+async def test_unknown_ref_is_rejected(write_tree):
+    with pytest.raises(ToolError, match="unknown reference '\\$nope'"):
+        await call(
+            "edit_tree", operations=[{"op": "link_child", "family_id": "$nope", "person_id": 1}]
+        )

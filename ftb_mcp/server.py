@@ -836,15 +836,20 @@ def _validate_operations(operations: list[dict[str, Any]]) -> list[dict[str, Any
     return operations
 
 
+_ID_FIELDS = frozenset(
+    {"person_id", "family_id", "fact_id", "husband_id", "wife_id", "old_person_id", "new_person_id"}
+)
+
+
 def _resolve_refs(op: dict[str, Any], refs: dict[str, int]) -> dict[str, Any]:
-    """Replace '$name' values with the ids of records created earlier in the same call."""
-    resolved = {}
-    for key, value in op.items():
-        if isinstance(value, str) and value.startswith("$") and key not in ("ref", "op"):
+    """Replace '$name' in id fields with the ids of records created earlier in the same call."""
+    resolved = dict(op)
+    for key in _ID_FIELDS & op.keys():
+        value = op[key]
+        if isinstance(value, str) and value.startswith("$"):
             if value[1:] not in refs:
                 raise ToolError(f"{op['op']}: unknown reference {value!r}")
-            value = refs[value[1:]]
-        resolved[key] = value
+            resolved[key] = refs[value[1:]]
     return resolved
 
 

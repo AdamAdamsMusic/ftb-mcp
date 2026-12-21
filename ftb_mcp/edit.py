@@ -617,7 +617,8 @@ class Session:
                 )
         self.touched.add(person)
         shown = ", ".join(f"{name}={value!r}" for name, value in fields.items())
-        self.log.append(f"person {person}: name set {data_set}: {shown}")
+        label = "" if language == POLISH else f" (language {language})"
+        self.log.append(f"person {person}: name set {data_set}{label}: {shown}")
 
     def remove_name_set(self, person: int, data_set: int) -> None:
         """Delete an alternate name set; the main set and sets with sources, notes or media
@@ -1028,6 +1029,7 @@ class Session:
         )
         final_age = k["age"] or d["age"]
         recorded = []
+        seen: set[str] = set()  # a value both records share is written once
         for state in (k, d):
             parts = []
             if not _date_covered(final_date, state["date"]):
@@ -1037,6 +1039,8 @@ class Session:
                 parts.append(f"miejsce {text.decode('utf-8', 'replace')}")
             if state["age"] and state["age"] != final_age:
                 parts.append(f"wiek {state['age']}")
+            parts = [part for part in parts if part not in seen]
+            seen.update(parts)
             if parts:
                 recorded.append("inny zapis: " + "; ".join(parts))
         extra = recorded + ([note] if note else [])

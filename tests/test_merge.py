@@ -591,3 +591,12 @@ def test_delete_fact_only_removes_facts_that_record_nothing(project: Path) -> No
     con = sqlite3.connect(project)
     assert _fact_row(con, 18) is None
     assert _fact_row(con, 4) is not None
+
+
+def test_merge_facts_writes_a_value_both_records_share_once(project: Path) -> None:
+    s = _session(project)
+    a = s.add_individual_fact(KEEP, "BIRT", "1804", "Nowa Wola")
+    b = s.add_individual_fact(KEEP, "BIRT", "1790", "Nowa Wola")
+    recorded = s.merge_facts("individual", a, b, date="27 AUG 1805", place="Ruska Wola")
+    s.rollback()
+    assert recorded == ["inny zapis: data 1804; miejsce Nowa Wola", "inny zapis: data 1790"]

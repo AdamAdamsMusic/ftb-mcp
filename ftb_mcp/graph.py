@@ -118,7 +118,8 @@ class TreeIndex:
                    l.alias_name, l.aka, l.data_language,
                    ROW_NUMBER() OVER (
                        PARTITION BY d.individual_id
-                       ORDER BY {LANG_RANK.format(col="l.data_language")}
+                       ORDER BY {LANG_RANK.format(col="l.data_language")},
+                                d.individual_data_set_id
                    ) AS rn
             FROM individual_data_set d
             JOIN individual_lang_data l

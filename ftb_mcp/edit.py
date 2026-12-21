@@ -554,6 +554,60 @@ class Session:
         )
         self.log.append(f"family {family_id}: child {person_id} unlinked")
 
+    NAME_FIELDS = ("first_name", "last_name", "married_surname", "former_name", "aka", "nickname")
+
+    def _name_sets(self, person: int) -> list[int]:
+        return [
+            r[0]
+            for r in self.db.execute(
+                "SELECT individual_data_set_id FROM individual_data_set "
+                "WHERE individual_id=? AND delete_flag=0 ORDER BY individual_data_set_id",
+                (person,),
+            )
+        ]
+
+    def set_name(self, person: int, data_set: int | None = None, **fields: str) -> None:
+        """Set name fields on one name set of ``person`` (default: the main set, which FTB
+        shows as the name) in every language row of that set."""
+        unknown = set(fields) - set(self.NAME_FIELDS)
+        if unknown or not fields:
+            raise EditError(f"name fields must be among {', '.join(self.NAME_FIELDS)}")
+        sets = self._name_sets(person)
+        if not sets:
+            raise EditError(f"person {person} has no name set")
+        data_set = sets[0] if data_set is None else data_set
+        if data_set not in sets:
+            raise EditError(f"name set {data_set} does not belong to person {person}")
+        columns = ", ".join(f"{name}=?" for name in fields)
+        cur = self.db.execute(
+            f"UPDATE individual_lang_data SET {columns} WHERE individual_data_set_id=?",
+            (*fields.values(), data_set),
+        )
+        if cur.rowcount == 0:
+            raise EditError(f"name set {data_set} has no name rows")
+        self.touched.add(person)
+        shown = ", ".join(f"{name}={value!r}" for name, value in fields.items())
+        self.log.append(f"person {person}: name set {data_set}: {shown}")
+
+    def remove_name_set(self, person: int, data_set: int) -> None:
+        """Delete an alternate name set; the main set and sets with sources, notes or media
+        stay."""
+        sets = self._name_sets(person)
+        if data_set not in sets:
+            raise EditError(f"name set {data_set} does not belong to person {person}")
+        if data_set == sets[0]:
+            raise EditError(f"name set {data_set} is the main name of person {person}")
+        if self._has_refs(
+            self._tokens("individual_data_set", "individual_data_set_id", data_set, 5)
+        ):
+            raise EditError(f"name set {data_set} has sources, notes or media attached")
+        label = " / ".join(f"{r[1]} {r[2]}".strip() for r in self._name_rows(data_set))
+        self.db.execute(
+            "DELETE FROM individual_data_set WHERE individual_data_set_id=?", (data_set,)
+        )
+        self.touched.add(person)
+        self.log.append(f"person {person}: alternate name {data_set} removed ({label})")
+
     def attach_image(self, kind: str, fact_id: int, image_path: Path, title: str) -> int:
         """Attach a JPEG to a fact the way FTB 8 does (media item, thumbnails, connection).
 

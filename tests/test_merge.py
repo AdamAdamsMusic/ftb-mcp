@@ -397,3 +397,46 @@ def _row(first, last, married="", former="", lang=16):
 )
 def test_names_covered(drop: tuple, keep: tuple, covered: bool) -> None:
     assert edit.Session._names_covered({drop}, {keep}) is covered
+
+
+def test_set_name_changes_every_language_row_of_the_main_set(project: Path) -> None:
+    s = _session(project)
+    s.set_name(2, married_surname="Herdová", former_name="Nováková")
+    s.commit(check_running=False)
+    con = sqlite3.connect(project)
+    rows = con.execute(
+        "SELECT data_language, first_name, married_surname, former_name FROM individual_lang_data "
+        "WHERE individual_data_set_id=2 ORDER BY data_language"
+    ).fetchall()
+    assert rows == [(0, "Anna", "Herdová", "Nováková"), (20, "Anna", "Herdová", "Nováková")]
+
+
+def test_remove_name_set_keeps_the_main_name(project: Path) -> None:
+    con = sqlite3.connect(project)
+    alternate = con.execute(
+        "INSERT INTO individual_data_set (delete_flag, individual_id) VALUES (0, 2)"
+    ).lastrowid
+    con.execute(
+        "INSERT INTO individual_lang_data (individual_data_set_id, data_language, first_name, "
+        "last_name) VALUES (?, 20, 'Anna', 'Herdová')",
+        (alternate,),
+    )
+    con.commit()
+    con.close()
+    s = _session(project)
+    with pytest.raises(edit.EditError):
+        s.remove_name_set(2, 2)
+    with pytest.raises(edit.EditError):
+        s.set_name(2, nonsense="x")
+    s.remove_name_set(2, alternate)
+    s.commit(check_running=False)
+    con = sqlite3.connect(project)
+    assert con.execute(
+        "SELECT individual_data_set_id FROM individual_data_set WHERE individual_id=2"
+    ).fetchall() == [(2,)]
+    assert (
+        con.execute(
+            "SELECT count(*) FROM individual_lang_data WHERE individual_data_set_id=?", (alternate,)
+        ).fetchone()[0]
+        == 0
+    )

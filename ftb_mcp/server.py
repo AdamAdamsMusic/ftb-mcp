@@ -805,6 +805,7 @@ _OPERATION_FIELDS: dict[str, tuple[str, ...]] = {
     "set_description": ("kind", "fact_id", "text", "mode"),
     "add_fact": ("person_id", "tag"),
     "replace_spouse": ("family_id", "old_person_id", "new_person_id"),
+    "unlink_child": ("family_id", "person_id"),
     "attach_image": ("kind", "fact_id", "path", "title"),
 }
 
@@ -862,6 +863,8 @@ def _apply_operation(session: edit.Session, op: dict[str, Any]) -> None:
         )
     elif name == "replace_spouse":
         session.replace_spouse(op["family_id"], op["old_person_id"], op["new_person_id"])
+    elif name == "unlink_child":
+        session.unlink_child(op["family_id"], op["person_id"])
     elif name == "attach_image":
         session.attach_image(op["kind"], op["fact_id"], Path(op["path"]), op["title"])
 
@@ -874,7 +877,9 @@ def _apply_operation(session: edit.Session, op: dict[str, Any]) -> None:
         "{op:'set_description', kind, fact_id, text, mode:'replace'|'append'} "
         "(append joins with '|' to the current Polish description), "
         "{op:'add_fact', person_id, tag, date?, place?, description?}, "
-        "{op:'replace_spouse', family_id, old_person_id, new_person_id}, or "
+        "{op:'replace_spouse', family_id, old_person_id, new_person_id}, "
+        "{op:'unlink_child', family_id, person_id} (detach a wrong parent family; the "
+        "person stays), or "
         "{op:'attach_image', kind, fact_id, path, title}; kind is 'individual' or "
         "'family'. Preview first (apply=false, the default): nothing is written and the "
         "returned changes list is exactly what would happen. Call again with apply=true "

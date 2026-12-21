@@ -53,7 +53,8 @@ def project(tmp_path: Path) -> Path:
         con.executemany(
             "INSERT INTO gene_entities_identifier_main_data "
             "(gene_entity_type_id, next_identifier_value) VALUES (?,?)",
-            [(7, 800), (8, 700), (20, 500)],
+            # 18 = repository; FTB starts it at 1 (Adam's tree holds 1 and no repositories)
+            [(7, 800), (8, 700), (18, 1), (20, 500)],
         )
         con.commit()
     finally:
@@ -128,7 +129,7 @@ def test_add_repository_and_source_create_token_and_polish_row(project: Path) ->
                 "FROM gene_entities_identifier_main_data"
             )
         )
-        assert counters[8] == 701 and counters[20] == 501
+        assert counters[8] == 701 and counters[18] == 2 and counters[20] == 501
         assert con.execute("PRAGMA foreign_key_check").fetchall() == []
     finally:
         con.close()

@@ -51,6 +51,7 @@ ID_COUNTERS = {
     8: ("source_main_data", "source_id"),
     9: ("note_main_data", "note_id"),
     15: ("album_main_data", "album_id"),
+    18: ("repository_main_data", "repository_id"),  # CRepositoryMgr::CreateNewRepository
     19: ("task_main_data", "task_id"),
     20: ("token_on_item", "token_on_item_id"),
 }
@@ -726,13 +727,6 @@ class Session:
         ):
             raise EditError("this tree has no repository tables")
 
-    def _next_table_id(self, table: str, key: str) -> int:
-        """Next local id for a table FTB has no observable id counter for."""
-        used = self.db.execute(
-            f"SELECT max({key}) FROM {table} WHERE {key} < ?", (LOCAL_ID_LIMIT,)
-        ).fetchone()[0]
-        return (used or 0) + 1
-
     def add_repository(
         self,
         name: str,
@@ -744,11 +738,11 @@ class Session:
     ) -> int:
         """Create a repository with one Polish name/address row; returns its id.
 
-        FTB's repository INSERT writes ``phone`` into ``phone1`` and a GUID. Repositories
-        have no observable id counter, so the id is the next unused local id.
+        FTB's repository INSERT writes ``phone`` into ``phone1`` and a GUID. The id comes
+        from counter 18, as in FTB (an unset counter starts at 1).
         """
         self._require_repository_tables()
-        repository_id = self._next_table_id("repository_main_data", "repository_id")
+        repository_id = self._next_id(18)
         self.db.execute(
             "INSERT INTO repository_main_data (repository_id, phone1, phone2, fax, email, "
             "website, delete_flag, guid, token_on_item_id) VALUES (?,?,'','',?,?,0,?,NULL)",

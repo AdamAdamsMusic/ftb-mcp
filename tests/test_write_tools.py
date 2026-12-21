@@ -437,3 +437,63 @@ async def test_set_name_through_edit_tree_targets_the_given_language(write_tree)
         )
     with pytest.raises(ToolError, match="give at least one of"):
         await call("edit_tree", operations=[{"op": "set_name", "person_id": 2}])
+
+
+@pytest.mark.anyio
+async def test_merge_move_and_delete_facts_preview_then_apply(write_tree):
+    project, read_copy = write_tree
+    operations = [
+        {"op": "add_fact", "person_id": 3, "tag": "DEAT", "date": "1823", "ref": "d"},
+        {
+            "op": "merge_facts",
+            "kind": "individual",
+            "keep_fact_id": 11,
+            "drop_fact_id": "$d",
+            "note": "akt 88",
+        },
+        {"op": "move_fact", "kind": "individual", "fact_id": 12, "to_id": 4},
+        {"op": "delete_fact", "kind": "individual", "fact_id": 18},
+    ]
+    before = project.read_bytes()
+    preview = await call("edit_tree", operations=operations)
+    assert preview["mode"] == "preview"
+    assert project.read_bytes() == before
+    assert any("merged into 11" in line for line in preview["changes"])
+
+    applied = await call("edit_tree", operations=operations, apply=True)
+    assert applied["changes"] == preview["changes"]
+    created = applied["created"]["d"]
+    db = sqlite3.connect(project)
+    assert db.execute(
+        "SELECT count(*) FROM individual_fact_main_data WHERE individual_fact_id IN (?, 18)",
+        (created,),
+    ).fetchone() == (0,)
+    assert polish_header(db, 11) == "inny zapis: data 1823|akt 88"
+    assert db.execute(
+        "SELECT individual_id FROM individual_fact_main_data WHERE individual_fact_id=12"
+    ).fetchone() == (4,)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("operations", "match"),
+    [
+        (
+            [{"op": "merge_facts", "kind": "individual", "keep_fact_id": 10}],
+            "missing field 'drop_fact_id'",
+        ),
+        (
+            [{"op": "merge_facts", "kind": "individual", "keep_fact_id": 10, "drop_fact_id": 13}],
+            "belong to",
+        ),
+        ([{"op": "delete_fact", "kind": "individual", "fact_id": 4}], "a description"),
+        ([{"op": "move_fact", "kind": "individual", "fact_id": 4, "to_id": 777}], "not found"),
+    ],
+)
+async def test_fact_operations_refuse_unsafe_edits_and_write_nothing(write_tree, operations, match):
+    project, read_copy = write_tree
+    before = project.read_bytes()
+    with pytest.raises(ToolError, match=match):
+        await call("edit_tree", operations=operations, apply=True)
+    assert project.read_bytes() == before
+    assert backups_of(project) == []

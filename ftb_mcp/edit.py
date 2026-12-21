@@ -96,6 +96,18 @@ def _date_coverage(keep: bytes, drop: bytes) -> str | None:
     return None
 
 
+def _date_text(blob: bytes) -> str:
+    """The display string of a stored fact date ('' for an undated fact)."""
+    return decode.pb_text(blob, (1,)).strip() if blob else ""
+
+
+def _date_covered(final: bytes, other: bytes) -> bool:
+    """True when ``other`` says nothing ``final`` does not: empty, equal or coarser."""
+    if not other or _date_text(final).upper() == _date_text(other).upper():
+        return True
+    return _date_coverage(final, other) in ("same", "keep")
+
+
 # ------------------------------------------------------------------ protobuf
 
 
@@ -825,27 +837,32 @@ class Session:
             "langs": langs,
         }
 
-    def _try_absorb_fact(
-        self, keep_fact: int, drop_fact: int, kind: str = "individual"
-    ) -> str | None:
-        """Fold ``drop_fact`` into ``keep_fact`` when nothing would be lost; return why not."""
-        table, key, age_col, cause_col, item_type = self._fact_cols(kind)
-        k, d = self._fact_state(keep_fact, kind), self._fact_state(drop_fact, kind)
-        if (k["token"], k["type"]) != (d["token"], d["type"]):
-            return "different event"
-        coverage = _date_coverage(k["date"], d["date"])
-        if coverage is None:
-            return "different date"
-        if (
-            d["places"]
-            and k["places"]
-            and not set(d["places"].values()) <= set(k["places"].values())
-        ):
-            return "different place"
-        if d["age"] and k["age"] and d["age"] != k["age"]:
-            return "different age"
-        # description and cause of death per language: drop text must already be in keep's
-        # text or keep's field empty; RESI headers are protobuf and are only compared whole
+    def _release_place(self, place_id: int | None) -> None:
+        """Delete a place row nothing uses any more. A row still used elsewhere stays: its
+        foreign keys would silently clear the place of every fact sharing it."""
+        if place_id is None:
+            return
+        used = sum(
+            self.db.execute(
+                f"SELECT count(*) FROM {table} WHERE place_id=?", (place_id,)
+            ).fetchone()[0]
+            for table in (
+                "individual_fact_main_data",
+                "family_fact_main_data",
+                "media_item_main_data",
+            )
+            if self._has_table(table)
+        )
+        if not used:
+            self.db.execute("DELETE FROM places_main_data WHERE place_id=?", (place_id,))
+
+    @staticmethod
+    def _merge_texts(k: dict, d: dict) -> dict[int, tuple[bytes, bytes]] | None:
+        """Description and cause of death per language of two records of one fact.
+
+        A drop text already contained in the kept one is not repeated, otherwise the two are
+        joined with '|'. None when two RESI descriptions differ: they are protobuf, not text.
+        """
         merged: dict[int, tuple[bytes, bytes]] = {}
         for lang, (dh, dc) in d["langs"].items():
             kh, kc = k["langs"].get(lang, (b"", b""))
@@ -856,20 +873,38 @@ class Session:
                 elif not kv:
                     parts.append(dv)
                 elif k["token"] == "RESI":
-                    return "different description"
+                    return None
                 else:
                     parts.append(kv + b"|" + dv)
             merged[lang] = (parts[0], parts[1])
-        # nothing is lost: apply
-        if coverage == "drop":
-            self.db.execute(
-                f"UPDATE {table} SET date=(SELECT date FROM {table} WHERE {key}=?), "
-                f"sorted_date=(SELECT sorted_date FROM {table} WHERE {key}=?), "
-                f"lower_bound_search_date=(SELECT lower_bound_search_date FROM {table} "
-                f"WHERE {key}=?), upper_bound_search_date=(SELECT upper_bound_search_date "
-                f"FROM {table} WHERE {key}=?) WHERE {key}=?",
-                (drop_fact, drop_fact, drop_fact, drop_fact, keep_fact),
-            )
+        return merged
+
+    def _copy_date(self, kind: str, source: int, target: int) -> None:
+        table, key, *_ = self._fact_cols(kind)
+        self.db.execute(
+            f"UPDATE {table} SET date=(SELECT date FROM {table} WHERE {key}=?), "
+            f"sorted_date=(SELECT sorted_date FROM {table} WHERE {key}=?), "
+            f"lower_bound_search_date=(SELECT lower_bound_search_date FROM {table} "
+            f"WHERE {key}=?), upper_bound_search_date=(SELECT upper_bound_search_date "
+            f"FROM {table} WHERE {key}=?) WHERE {key}=?",
+            (source, source, source, source, target),
+        )
+
+    def _fold_fact(
+        self,
+        kind: str,
+        keep_fact: int,
+        drop_fact: int,
+        k: dict,
+        d: dict,
+        merged: dict[int, tuple[bytes, bytes]],
+        *,
+        take_place: bool,
+    ) -> dict:
+        """Write ``merged`` texts into ``keep_fact``, give it the drop fact's age (and place,
+        when ``take_place`` and it has none), move the drop fact's citations, notes and media
+        to it and delete ``drop_fact``. Returns the moved reference counts."""
+        table, key, age_col, cause_col, item_type = self._fact_cols(kind)
         lang_table = f"{kind}_fact_lang_data"
         for lang, (header, cause) in merged.items():
             if lang in k["langs"]:
@@ -893,21 +928,205 @@ class Session:
         if d["age"] and not k["age"]:
             self.db.execute(f"UPDATE {table} SET {age_col}=? WHERE {key}=?", (d["age"], keep_fact))
         drop_place = d["place_id"]
-        if d["places"] and not k["places"]:
+        if take_place and d["places"] and not k["places"]:
             # hand the drop fact's place row to the keep fact
             self.db.execute(f"UPDATE {table} SET place_id=? WHERE {key}=?", (drop_place, keep_fact))
             self.db.execute(f"UPDATE {table} SET place_id=NULL WHERE {key}=?", (drop_fact,))
-            if k["place_id"] is not None:
-                self.db.execute("DELETE FROM places_main_data WHERE place_id=?", (k["place_id"],))
+            self._release_place(k["place_id"])
             drop_place = None
+        moved = {"citations": 0, "notes": 0, "media": 0}
         tokens = self._tokens(table, key, drop_fact, item_type)
         if self._has_refs(tokens):
             target = self._main_token(table, key, keep_fact, item_type)
-            self._move_refs(tokens, target, keep_fact, item_type)
+            moved = self._move_refs(tokens, target, keep_fact, item_type)
         self.db.execute(f"DELETE FROM {table} WHERE {key}=?", (drop_fact,))
-        if drop_place is not None:
-            self.db.execute("DELETE FROM places_main_data WHERE place_id=?", (drop_place,))
+        self._release_place(drop_place)
+        return moved
+
+    def _try_absorb_fact(
+        self, keep_fact: int, drop_fact: int, kind: str = "individual"
+    ) -> str | None:
+        """Fold ``drop_fact`` into ``keep_fact`` when nothing would be lost; return why not."""
+        k, d = self._fact_state(keep_fact, kind), self._fact_state(drop_fact, kind)
+        if (k["token"], k["type"]) != (d["token"], d["type"]):
+            return "different event"
+        coverage = _date_coverage(k["date"], d["date"])
+        if coverage is None:
+            return "different date"
+        if (
+            d["places"]
+            and k["places"]
+            and not set(d["places"].values()) <= set(k["places"].values())
+        ):
+            return "different place"
+        if d["age"] and k["age"] and d["age"] != k["age"]:
+            return "different age"
+        merged = self._merge_texts(k, d)
+        if merged is None:
+            return "different description"
+        # nothing is lost: apply
+        if coverage == "drop":
+            self._copy_date(kind, drop_fact, keep_fact)
+        self._fold_fact(kind, keep_fact, drop_fact, k, d, merged, take_place=True)
         return None
+
+    # -- merging, moving and deleting single facts
+    def _fact_owner(self, kind: str, fact_id: int) -> tuple[str, int]:
+        table, key, *_ = self._fact_cols(kind)
+        column = "individual_id" if kind == "individual" else "family_id"
+        return column, self._one(f"SELECT {column} FROM {table} WHERE {key}=?", (fact_id,))[0]
+
+    def merge_facts(
+        self,
+        kind: str,
+        keep_fact: int,
+        drop_fact: int,
+        *,
+        date: str | None = None,
+        place: str | None = None,
+        note: str | None = None,
+    ) -> list[str]:
+        """Merge two records of one event of one person (or family) into ``keep_fact``.
+
+        The kept fact gets ``date`` and ``place`` when given, else its own values, completed
+        by the drop fact's where they refine them (a finer date, a place where it has none).
+        Every date, place and age of either record that the result no longer shows is added
+        to the kept fact's Polish description as 'inny zapis: ...'; descriptions and causes
+        of death are joined, ``note`` is appended, and citations, notes and media move to
+        the kept fact. Then the drop fact is deleted. Returns the 'inny zapis' entries.
+        """
+        if keep_fact == drop_fact:
+            raise EditError(f"{kind} fact {keep_fact}: keep and drop are the same fact")
+        column, keep_owner = self._fact_owner(kind, keep_fact)
+        _, drop_owner = self._fact_owner(kind, drop_fact)
+        if keep_owner != drop_owner:
+            raise EditError(
+                f"{kind} facts {keep_fact} and {drop_fact} belong to {column} {keep_owner} and "
+                f"{drop_owner}; move_fact first if they record the same event"
+            )
+        k, d = self._fact_state(keep_fact, kind), self._fact_state(drop_fact, kind)
+        if (k["token"], k["type"]) != (d["token"], d["type"]):
+            raise EditError(
+                f"{kind} facts {keep_fact} ({k['token']} {k['type']}) and {drop_fact} "
+                f"({d['token']} {d['type']}) are different events"
+            )
+        merged = self._merge_texts(k, d)
+        if merged is None:
+            raise EditError(
+                f"{kind} facts {keep_fact} and {drop_fact}: their RESI descriptions differ "
+                "and are not plain text; merge them in Family Tree Builder"
+            )
+        if date is not None:
+            final_date = encode_date(date)[0]
+        elif _date_coverage(k["date"], d["date"]) == "drop":
+            final_date = d["date"]
+        else:
+            final_date = k["date"]
+        # place texts are stored bytes; compare as bytes, write into the note as text
+        final_places = (
+            {place.encode()} if place is not None else set((k["places"] or d["places"]).values())
+        )
+        final_age = k["age"] or d["age"]
+        recorded = []
+        for state in (k, d):
+            parts = []
+            if not _date_covered(final_date, state["date"]):
+                parts.append(f"data {_date_text(state['date'])}")
+            if state["places"] and not set(state["places"].values()) <= final_places:
+                text = state["places"].get(POLISH) or next(iter(state["places"].values()))
+                parts.append(f"miejsce {text.decode('utf-8', 'replace')}")
+            if state["age"] and state["age"] != final_age:
+                parts.append(f"wiek {state['age']}")
+            if parts:
+                recorded.append("inny zapis: " + "; ".join(parts))
+        extra = recorded + ([note] if note else [])
+        if extra:
+            if k["token"] == "RESI":
+                raise EditError(
+                    f"{kind} facts {keep_fact} and {drop_fact}: a RESI description is not plain "
+                    "text, so the other record cannot be written into it"
+                )
+            header, cause = merged.get(POLISH, k["langs"].get(POLISH, (b"", b"")))
+            text = "|".join(extra).encode()
+            merged[POLISH] = (header + b"|" + text if header else text, cause)
+        people = self._people_of_fact(kind, keep_fact)
+        if date is not None:
+            self.set_date(kind, keep_fact, date)
+        elif final_date != k["date"]:
+            self._copy_date(kind, drop_fact, keep_fact)
+            self.log.append(f"{kind} fact {keep_fact}: date -> {_date_text(final_date)}")
+        if place is not None:
+            self.set_place(kind, keep_fact, place)
+        for lang, (header, _cause) in merged.items():
+            if header != k["langs"].get(lang, (b"", b""))[0]:
+                label = "" if lang == POLISH else f" (language {lang})"
+                shown = header.decode("utf-8", "replace")
+                self.log.append(f"{kind} fact {keep_fact}: description{label} -> {shown}")
+        moved = self._fold_fact(kind, keep_fact, drop_fact, k, d, merged, take_place=place is None)
+        self.touched.update(people)
+        refs = ", ".join(f"{n} {name}" for name, n in moved.items() if n)
+        self.log.append(
+            f"{kind} fact {drop_fact} ({d['token']}) merged into {keep_fact}"
+            + (f"; moved {refs}" if refs else "")
+        )
+        return recorded
+
+    def move_fact(self, kind: str, fact_id: int, to: int) -> None:
+        """Give a fact, with its description, place, citations, notes and media, to another
+        person (individual facts) or family (family facts)."""
+        table, key, *_ = self._fact_cols(kind)
+        column, current = self._fact_owner(kind, fact_id)
+        if current == to:
+            raise EditError(f"{kind} fact {fact_id} already belongs to {column} {to}")
+        owner_table = "individual_main_data" if kind == "individual" else "family_main_data"
+        self._one(f"SELECT 1 FROM {owner_table} WHERE {column}=?", (to,))
+        before = self._people_of_fact(kind, fact_id)
+        self.db.execute(f"UPDATE {table} SET {column}=? WHERE {key}=?", (to, fact_id))
+        self.touched.update(before + self._people_of_fact(kind, fact_id))
+        token = self._one(f"SELECT token FROM {table} WHERE {key}=?", (fact_id,))[0]
+        self.log.append(f"{kind} fact {fact_id} ({token}): moved from {current} to {to}")
+
+    def delete_fact(self, kind: str, fact_id: int) -> None:
+        """Delete a fact that records nothing: no date, place, age, type, description, cause
+        of death, citation, note or media. Anything else is merged (``merge_facts``) or moved
+        (``move_fact``), so no information is lost. An empty death or burial of a person who
+        is not marked deceased stays: it is the only sign of the death."""
+        table, key, _age, _cause, item_type = self._fact_cols(kind)
+        s = self._fact_state(fact_id, kind)
+        held = [
+            name
+            for name, value in (
+                ("a date", s["date"]),
+                ("a place", s["places"]),
+                ("an age", s["age"]),
+                ("a type", s["type"]),
+                ("a description", any(h or c for h, c in s["langs"].values())),
+                (
+                    "citations, notes or media",
+                    self._has_refs(self._tokens(table, key, fact_id, item_type)),
+                ),
+            )
+            if value
+        ]
+        if held:
+            raise EditError(
+                f"{kind} fact {fact_id} ({s['token']}) holds {', '.join(held)}; merge it into "
+                "another record of the event (merge_facts) instead of deleting it"
+            )
+        people = self._people_of_fact(kind, fact_id)
+        if kind == "individual" and s["token"] in ("DEAT", "BURI"):
+            alive = self._one(
+                "SELECT is_alive FROM individual_main_data WHERE individual_id=?", (people[0],)
+            )[0]
+            if alive != 2:
+                raise EditError(
+                    f"individual fact {fact_id} ({s['token']}) is the only sign that person "
+                    f"{people[0]} died (not marked deceased); keep it"
+                )
+        self.db.execute(f"DELETE FROM {table} WHERE {key}=?", (fact_id,))
+        self._release_place(s["place_id"])
+        self.touched.update(people)
+        self.log.append(f"{kind} fact {fact_id} ({s['token']}) deleted (it recorded nothing)")
 
     def _fold_or_move_facts(
         self, kind: str, owner_col: str, keep: int, drop: int, report: dict

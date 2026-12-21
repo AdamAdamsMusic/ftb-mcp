@@ -450,3 +450,144 @@ def test_remove_name_set_keeps_the_main_name(project: Path) -> None:
         ).fetchone()[0]
         == 0
     )
+
+
+def _fact_row(con: sqlite3.Connection, fact: int) -> tuple | None:
+    return con.execute(
+        "SELECT f.individual_id, CAST(f.date AS BLOB), l.place, h.header "
+        "FROM individual_fact_main_data f "
+        "LEFT JOIN places_lang_data l ON l.place_id=f.place_id AND l.data_language=16 "
+        "LEFT JOIN individual_fact_lang_data h ON h.individual_fact_id=f.individual_fact_id "
+        "AND h.data_language=16 WHERE f.individual_fact_id=?",
+        (fact,),
+    ).fetchone()
+
+
+def _cite(s: edit.Session, fact: int, citation_id: int) -> int:
+    token = s._main_token("individual_fact_main_data", "individual_fact_id", fact, 3)
+    _copy_row(
+        s.db,
+        "citation_main_data",
+        "citation_id",
+        1,
+        citation_id=citation_id,
+        external_token_on_item_id=token,
+        token_on_item_id=None,
+    )
+    return token
+
+
+def test_merge_facts_records_every_value_the_result_no_longer_shows(project: Path) -> None:
+    s = _session(project)
+    a = s.add_individual_fact(KEEP, "BIRT", "1804", "Nowa Wola", "akt 1")
+    b = s.add_individual_fact(KEEP, "BIRT", "1790", "Ruska Wola", "akt 2")
+    _cite(s, b, 9100)
+    drop_place = s.db.execute(
+        "SELECT place_id FROM individual_fact_main_data WHERE individual_fact_id=?", (b,)
+    ).fetchone()[0]
+    recorded = s.merge_facts(
+        "individual",
+        a,
+        b,
+        date="27 AUG 1805",
+        place="Ruska Wola (obecnie Nowa Wola)",
+        note="indeks 1805",
+    )
+    s.commit(check_running=False)
+
+    con = sqlite3.connect(project)
+    assert recorded == [
+        "inny zapis: data 1804; miejsce Nowa Wola",
+        "inny zapis: data 1790; miejsce Ruska Wola",
+    ]
+    person, date, place, header = _fact_row(con, a)
+    assert person == KEEP
+    assert edit._date_text(date) == "27 AUG 1805"
+    assert place == "Ruska Wola (obecnie Nowa Wola)"
+    assert header == (
+        "akt 1|akt 2|inny zapis: data 1804; miejsce Nowa Wola|"
+        "inny zapis: data 1790; miejsce Ruska Wola|indeks 1805"
+    )
+    assert _fact_row(con, b) is None
+    # the citation follows the kept fact; the dropped fact's place row is gone
+    assert con.execute(
+        "SELECT t.entity_id FROM citation_main_data c JOIN token_on_item t "
+        "ON t.token_on_item_id=c.external_token_on_item_id WHERE c.citation_id=9100"
+    ).fetchone() == (a,)
+    assert con.execute(
+        "SELECT count(*) FROM places_main_data WHERE place_id=?", (drop_place,)
+    ).fetchone() == (0,)
+    assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_merge_facts_takes_a_finer_date_and_missing_place_without_notes(project: Path) -> None:
+    s = _session(project)
+    a = s.add_individual_fact(KEEP, "BIRT", "1841", None, "akt 14")
+    b = s.add_individual_fact(KEEP, "BIRT", "10 FEB 1841", "Serniki", "akt 14")
+    assert s.merge_facts("individual", a, b) == []
+    s.commit(check_running=False)
+    _person, date, place, header = _fact_row(sqlite3.connect(project), a)
+    assert (edit._date_text(date), place, header) == ("10 FEB 1841", "Serniki", "akt 14")
+
+
+def test_merge_facts_keeps_a_place_row_other_facts_share(project: Path) -> None:
+    s = _session(project)
+    a = s.add_individual_fact(KEEP, "DEAT", "1822", "Serniki")
+    b = s.add_individual_fact(KEEP, "DEAT", "1822")
+    # an older tree shares one place row between facts (place 1 also belongs to fact 1)
+    s.db.execute("UPDATE individual_fact_main_data SET place_id=1 WHERE individual_fact_id=?", (b,))
+    shared = s.db.execute("SELECT place FROM places_lang_data WHERE place_id=1").fetchone()[0]
+    assert s.merge_facts("individual", a, b) == [f"inny zapis: miejsce {shared}"]
+    s.commit(check_running=False)
+    con = sqlite3.connect(project)
+    assert con.execute(
+        "SELECT place_id FROM individual_fact_main_data WHERE individual_fact_id=1"
+    ).fetchone() == (1,)
+
+
+def test_merge_facts_refuses_other_owners_and_other_events(project: Path) -> None:
+    s = _session(project)
+    a = s.add_individual_fact(KEEP, "BIRT", "1760")
+    with pytest.raises(edit.EditError, match="belong to"):
+        s.merge_facts("individual", a, 13)  # person 4's birth
+    with pytest.raises(edit.EditError, match="different events"):
+        s.merge_facts("individual", a, 11)  # person 3's death
+    with pytest.raises(edit.EditError, match="same fact"):
+        s.merge_facts("individual", a, a)
+    s.rollback()
+
+
+def test_move_fact_takes_its_citation_along(project: Path) -> None:
+    s = _session(project)
+    death = s.add_individual_fact(KEEP, "DEAT", "1 APR 1830", None, "akt 44")
+    token = _cite(s, death, 9101)
+    s.move_fact("individual", death, 4)
+    with pytest.raises(edit.EditError, match="already belongs"):
+        s.move_fact("individual", death, 4)
+    s.commit(check_running=False)
+    con = sqlite3.connect(project)
+    assert _fact_row(con, death)[0] == 4
+    assert con.execute(
+        "SELECT external_token_on_item_id FROM citation_main_data WHERE citation_id=9101"
+    ).fetchone() == (token,)
+
+
+def test_delete_fact_only_removes_facts_that_record_nothing(project: Path) -> None:
+    s = _session(project)
+    with pytest.raises(edit.EditError, match="a description"):
+        s.delete_fact("individual", 4)  # religion with a description
+    dated = s.add_individual_fact(KEEP, "OCCU", "1790")
+    with pytest.raises(edit.EditError, match="a date"):
+        s.delete_fact("individual", dated)
+    cited = s.add_individual_fact(KEEP, "OCCU")
+    _cite(s, cited, 9102)
+    with pytest.raises(edit.EditError, match="citations"):
+        s.delete_fact("individual", cited)
+    living_death = s.add_individual_fact(6, "DEAT")  # person 6 is not marked deceased
+    with pytest.raises(edit.EditError, match="only sign"):
+        s.delete_fact("individual", living_death)
+    s.delete_fact("individual", 18)  # an empty burial of a deceased person
+    s.commit(check_running=False)
+    con = sqlite3.connect(project)
+    assert _fact_row(con, 18) is None
+    assert _fact_row(con, 4) is not None

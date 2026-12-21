@@ -813,6 +813,9 @@ _OPERATION_FIELDS: dict[str, tuple[str, ...]] = {
     "replace_spouse": ("family_id", "old_person_id", "new_person_id"),
     "unlink_child": ("family_id", "person_id"),
     "attach_image": ("kind", "fact_id", "path", "title"),
+    "merge_facts": ("kind", "keep_fact_id", "drop_fact_id"),
+    "move_fact": ("kind", "fact_id", "to_id"),
+    "delete_fact": ("kind", "fact_id"),
 }
 
 
@@ -856,6 +859,9 @@ _ID_FIELDS = frozenset(
         "old_person_id",
         "new_person_id",
         "data_set",
+        "keep_fact_id",
+        "drop_fact_id",
+        "to_id",
     }
 )
 
@@ -932,6 +938,19 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         session.unlink_child(op["family_id"], op["person_id"])
     elif name == "attach_image":
         created = session.attach_image(op["kind"], op["fact_id"], Path(op["path"]), op["title"])
+    elif name == "merge_facts":
+        session.merge_facts(
+            op["kind"],
+            op["keep_fact_id"],
+            op["drop_fact_id"],
+            date=op.get("date"),
+            place=op.get("place"),
+            note=op.get("note"),
+        )
+    elif name == "move_fact":
+        session.move_fact(op["kind"], op["fact_id"], op["to_id"])
+    elif name == "delete_fact":
+        session.delete_fact(op["kind"], op["fact_id"])
     if created is not None and op.get("ref"):
         refs[str(op["ref"])] = created
 
@@ -954,8 +973,18 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         "{op:'remove_name_set', person_id, data_set} (an alternate name without sources), "
         "{op:'replace_spouse', family_id, old_person_id, new_person_id}, "
         "{op:'unlink_child', family_id, person_id} (detach a wrong parent family; the "
-        "person stays), or "
-        "{op:'attach_image', kind, fact_id, path, title}; kind is 'individual' or "
+        "person stays), "
+        "{op:'attach_image', kind, fact_id, path, title}, "
+        "{op:'merge_facts', kind, keep_fact_id, drop_fact_id, date?, place?, note?} (two "
+        "records of one event of the same person or family: the kept fact gets date/place "
+        "when given, else its own values refined by the other's; every date, place or age "
+        "the result no longer shows is written into its Polish description as 'inny zapis: "
+        "...', descriptions are joined, note is appended, citations, notes and media move "
+        "over, then the other record is deleted), "
+        "{op:'move_fact', kind, fact_id, to_id} (to another person or family, with its "
+        "sources and media), or "
+        "{op:'delete_fact', kind, fact_id} (only a fact that records nothing; anything else "
+        "must be merged); kind is 'individual' or "
         "'family'. An operation that creates a record can carry ref:'name'; later "
         "operations use '$name' in place of the new id (returned under created). "
         "Preview first (apply=false, the default): nothing is written and the "

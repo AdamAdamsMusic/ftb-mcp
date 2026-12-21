@@ -484,19 +484,44 @@ class TestEvidence:
 
 class TestMedia:
     def test_returns_only_textual_metadata(self, db):
-        items = queries.media_for(db, None, lang=20, limit=25)
+        items = queries.media_for(db, 20, limit=25)
         assert items
-        allowed = {"media_item_id", "title", "description", "date", "place", "person_id"}
+        allowed = {
+            "media_item_id",
+            "title",
+            "description",
+            "date",
+            "place",
+            "is_scanned_document",
+            "image",
+            "linked_to",
+        }
         for item in items:
-            assert set(item) <= allowed
+            assert set(item) == allowed
+            image = item["image"]
+            if image is not None:
+                assert set(image) == {"file", "width", "height"}
+                assert "/" not in image["file"]
+                assert "\\" not in image["file"]
 
-    def test_items_without_any_text_are_dropped(self, db):
+    def test_untitled_items_are_returned_with_title_none(self, db):
         assert db.count("media_item_main_data") == 3
-        assert [item["media_item_id"] for item in queries.media_for(db, None, 20, 25)] == [1, 2]
+        items = queries.media_for(db, 20, limit=25)
+        assert [item["media_item_id"] for item in items] == [1, 2, 3]
+        untitled = items[2]
+        assert untitled["title"] is None
+        assert untitled["description"] is None
+        assert untitled["linked_to"] == []
 
     def test_media_can_be_filtered_to_one_person(self, db):
-        items = queries.media_for(db, [SIMON], lang=20, limit=25)
-        assert {item["person_id"] for item in items} == {SIMON}
+        items = queries.media_for(db, 20, person_id=SIMON, limit=25)
+        assert [item["media_item_id"] for item in items] == [1, 2]
+        assert {
+            link["person_id"]
+            for item in items
+            for link in item["linked_to"]
+            if link["kind"] == "person"
+        } == {SIMON}
 
 
 class TestStatistics:

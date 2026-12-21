@@ -89,9 +89,12 @@ claude mcp add --transport http ftb http://127.0.0.1:8000/mcp
 |---|---|
 | `get_sources` | Archives, record collections, matched trees |
 | `get_citations` | Citations for a person or from a source |
-| `get_media_metadata` | Title, description, date, place — **text only** |
+| `get_media_metadata` | Title, description, date, place, image file name and size, and what each item is attached to (person, event, family, marriage) — no image data or paths |
+| `search_facts` | Events across the tree by description text (e.g. act number), place, GEDCOM tag, years, attached scan yes/no; diacritic-insensitive |
+| `get_fact` | One event: owner, description, notes, citations, attached media |
+| `list_recent_changes` | People changed since a date — review edits before syncing |
 | `get_statistics` | Demographics, lifespans, names, places, research completeness |
-| `check_consistency` | MyHeritage-style consistency check: impossible dates, duplicate facts, same-named siblings, spelling variants (Polish surname gender forms excluded); filter by check id or person |
+| `check_consistency` | MyHeritage-style consistency check: impossible dates, duplicate facts, same-named siblings, possible duplicate people, spelling variants (Polish surname gender forms excluded); filter by check id or person |
 
 Every text-returning tool accepts an optional `language` (`cs`, `en`, `pl`, or an FTB language
 number). Text falls back through *requested → Czech → English → any*, and results report

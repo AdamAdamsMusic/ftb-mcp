@@ -59,6 +59,9 @@ async def test_every_tool_is_registered():
         "get_media_metadata",
         "get_statistics",
         "check_consistency",
+        "search_facts",
+        "get_fact",
+        "list_recent_changes",
     }
 
 
@@ -143,6 +146,8 @@ async def test_all_read_tools_return_serialisable_results():
         ("get_media_metadata", {"limit": 3}),
         ("get_statistics", {}),
         ("check_consistency", {"limit": 5}),
+        ("search_facts", {"limit": 3}),
+        ("list_recent_changes", {"since": "2000-01-01", "limit": 3}),
     ]
     if family_id is not None:
         calls.append(("get_family", {"family_id": family_id}))
@@ -171,4 +176,13 @@ async def test_timeline_includes_child_births():
 async def test_media_never_leaks_binary_or_paths():
     media = await call("get_media_metadata", limit=50)
     for item in media["results"]:
-        assert set(item) <= {"media_item_id", "title", "description", "date", "place", "person_id"}
+        assert set(item) <= {
+            "media_item_id",
+            "title",
+            "description",
+            "date",
+            "place",
+            "is_scanned_document",
+            "image",
+            "linked_to",
+        }

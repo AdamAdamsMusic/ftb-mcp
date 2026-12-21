@@ -138,6 +138,110 @@ def load_fixture(tmp_path):
     return db, index
 
 
+def load_duplicate_fixture(tmp_path):
+    additions = b"""0 @I20@ INDI
+1 NAME Jan /Wysok/
+1 SEX M
+1 BIRT
+2 DATE 1 JAN 1900
+1 FAMC @F20@
+0 @I21@ INDI
+1 NAME Jan /Wysok/
+1 SEX M
+1 BIRT
+2 DATE 1 JAN 1900
+1 FAMC @F21@
+0 @I22@ INDI
+1 NAME Adam /Ojciec/
+1 SEX M
+0 @I23@ INDI
+1 NAME Maria /Matka/
+1 SEX F
+0 @I24@ INDI
+1 NAME Piotr /Ojciec/
+1 SEX M
+0 @I25@ INDI
+1 NAME Anna /Matka/
+1 SEX F
+0 @F20@ FAM
+1 HUSB @I22@
+1 WIFE @I23@
+1 CHIL @I20@
+0 @F21@ FAM
+1 HUSB @I24@
+1 WIFE @I25@
+1 CHIL @I21@
+0 @I26@ INDI
+1 NAME Stan /Kloc/
+1 SEX M
+1 BIRT
+2 DATE 1 JAN 1901
+1 FAMC @F22@
+0 @I27@ INDI
+1 NAME Stan /Kloc/
+1 SEX M
+1 BIRT
+2 DATE 1 JAN 1902
+1 FAMC @F23@
+0 @I32@ INDI
+1 NAME Tomasz /Ojciec/
+1 SEX M
+0 @I33@ INDI
+1 NAME Zofia /Matka/
+1 SEX F
+0 @F23@ FAM
+1 HUSB @I32@
+1 WIFE @I33@
+1 CHIL @I27@
+0 @I28@ INDI
+1 NAME Jan /Brat/
+1 SEX M
+0 @I29@ INDI
+1 NAME Maria /Brat/
+1 SEX F
+0 @F22@ FAM
+1 HUSB @I28@
+1 WIFE @I29@
+1 CHIL @I26@
+0 @I30@ INDI
+1 NAME Jan /Brat/
+1 SEX M
+1 BIRT
+2 DATE 1 JAN 1900
+1 FAMC @F24@
+0 @I31@ INDI
+1 NAME Jan /Brat/
+1 SEX M
+1 BIRT
+2 DATE 1 JAN 1900
+1 FAMC @F24@
+0 @F24@ FAM
+1 HUSB @I28@
+1 WIFE @I29@
+1 CHIL @I30@
+1 CHIL @I31@
+"""
+    path = tmp_path / "duplicate-consistency.ged"
+    path.write_bytes(GEDCOM.rsplit(b"0 TRLR", 1)[0] + additions + b"0 TRLR\n")
+    db = open_gedcom(path)
+    return db, TreeIndex(db, lang=0)
+
+
+def test_possible_duplicate_person_uses_corroboration_and_excludes_siblings(tmp_path):
+    db, index = load_duplicate_fixture(tmp_path)
+    try:
+        result = check_consistency(db, index, 0, checks=["possible_duplicate_person"], limit=100)
+        pairs = {tuple(row["person_ids"]): row for row in result["results"]}
+        # The GEDCOM importer assigns sequential person ids in record order.
+        assert (19, 20) in pairs
+        assert pairs[(19, 20)]["severity"] == "warning"
+        assert pairs[(19, 20)]["details"]["evidence"] == ["exact_birth_date"]
+        assert (25, 26) not in pairs
+        assert (31, 32) not in pairs
+    finally:
+        db.close()
+
+
 def test_chronology_relationship_surname_and_place_checks(tmp_path):
     db, index = load_fixture(tmp_path)
     try:

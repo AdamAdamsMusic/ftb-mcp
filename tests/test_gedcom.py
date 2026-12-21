@@ -553,7 +553,7 @@ def test_family_status_is_derived_from_the_facts(gedcom_db: FtbDatabase):
 
 
 def test_media_is_imported_from_the_fixture(gedcom_db: FtbDatabase):
-    items = queries.media_for(gedcom_db, None, 20, 10)
+    items = queries.media_for(gedcom_db, 20, limit=10)
     assert len(items) == 1
     assert items[0]["title"] == "Portrét Šimona Herdy"
     assert items[0]["description"] == "olej na plátně"
@@ -578,7 +578,7 @@ def test_media_metadata_is_imported_without_file_paths(tmp_path):
     with open_gedcom(path) as database:
         index = TreeIndex(database, lang=0)
         person_id = index.search(last_name="Lovelace")[0].person_id
-        items = queries.media_for(database, [person_id], 0, 10)
+        items = queries.media_for(database, 0, person_id=person_id, limit=10)
 
         titles = {item["title"] for item in items}
         assert titles == {"Portrait", "Parish register"}
@@ -641,6 +641,7 @@ async def test_every_tool_works_against_a_gedcom_file(gedcom_server):
         for entry in relatives.get(group, []):
             family_id = entry.get("family_id", family_id)
     assert family_id is not None
+    fact_id = (await call("search_facts", limit=1))["results"][0]["fact_id"]
 
     calls = [
         ("get_tree_info", {}),
@@ -661,6 +662,9 @@ async def test_every_tool_works_against_a_gedcom_file(gedcom_server):
         ("get_media_metadata", {"limit": 3}),
         ("get_statistics", {}),
         ("check_consistency", {"limit": 5}),
+        ("search_facts", {"limit": 3}),
+        ("get_fact", {"fact_id": fact_id}),
+        ("list_recent_changes", {"since": "2000-01-01", "limit": 3}),
     ]
     assert len(calls) == len(await server.mcp.list_tools())
 

@@ -60,7 +60,12 @@ CHECKS: dict[str, str] = {
         "A place differs by punctuation/case/spacing or up to two edits from a substantially "
         "more frequent place."
     ),
+    "possible_duplicate_person": (
+        "Two unrelated people with matching names, nearby birth years, and corroborating evidence "
+        "may be the same person."
+    ),
 }
+
 
 _SEVERITY_ORDER = {"error": 0, "warning": 1, "info": 2}
 _POST_DEATH_TAGS = frozenset({"BURI", "CREM", "PROB", "INHU", "INHUM"})
@@ -740,6 +745,139 @@ def check_consistency(
                     "younger_person_id": younger_id,
                 },
             )
+    # Potential duplicate records are compared only inside normalized name/surname buckets.
+    duplicate_buckets: dict[tuple[str, str], list[int]] = defaultdict(list)
+
+    def coarse_surname_key(value: str) -> str:
+        folded = fold(value).strip()
+        for ending in ("owna", "anka", "owa"):
+            if folded.endswith(ending):
+                return folded[: -len(ending)]
+        for ending in ("dzki", "dzka", "ski", "ska", "cki", "cka"):
+            if folded.endswith(ending):
+                return folded[: -len(ending)]
+        if folded.endswith(("y", "a", "i")):
+            return folded[:-1]
+        return folded
+
+    for pid, person in index.people.items():
+        given_key = fold(person.first_name).strip()
+        surname = fold(person.last_name).strip()
+        if given_key and surname and person.birth_year is not None:
+            duplicate_buckets[(given_key, coarse_surname_key(surname))].append(pid)
+
+    sibling_pairs = {
+        tuple(sorted((pid, sibling_id)))
+        for pid in person_ids
+        for sibling_id in index.siblings(pid)
+        if pid != sibling_id
+    }
+
+    def parents_by_gender(pid: int) -> dict[str, set[str]]:
+        result = {"father": set(), "mother": set()}
+        for parent_id in index.parents(pid):
+            parent = index.people[parent_id]
+            role = "father" if parent.gender == "M" else "mother" if parent.gender == "F" else None
+            name = fold(parent.first_name).strip()
+            if role and name:
+                result[role].add(name)
+        return result
+
+    for bucket in duplicate_buckets.values():
+        bucket.sort()
+        for position, left_id in enumerate(bucket):
+            left = index.people[left_id]
+            for right_id in bucket[position + 1 :]:
+                right = index.people[right_id]
+                pair = (left_id, right_id)
+                if (
+                    abs(left.birth_year - right.birth_year) > 2
+                    or (left.gender != "U" and right.gender != "U" and left.gender != right.gender)
+                    or not _same_surname_or_gender_form(left.last_name, right.last_name)
+                    or pair in sibling_pairs
+                ):
+                    continue
+
+                left_births = _birth_facts(p_facts, left_id)
+                right_births = _birth_facts(p_facts, right_id)
+                exact_dates: list[tuple[date, dict[str, Any], dict[str, Any]]] = []
+                for left_birth in left_births:
+                    left_start, left_end = _fact_range(left_birth)
+                    if left_start is None or left_start != left_end:
+                        continue
+                    for right_birth in right_births:
+                        right_start, right_end = _fact_range(right_birth)
+                        if right_start == right_end == left_start:
+                            exact_dates.append((left_start, left_birth, right_birth))
+
+                left_parents = parents_by_gender(left_id)
+                right_parents = parents_by_gender(right_id)
+                parent_matches: dict[str, list[str]] = {}
+                parent_mismatch = False
+                for role in ("father", "mother"):
+                    left_names, right_names = left_parents[role], right_parents[role]
+                    if left_names and right_names:
+                        if left_names != right_names:
+                            parent_mismatch = True
+                            break
+                        parent_matches[role] = sorted(left_names)
+
+                left_spouses = {
+                    fold(index.people[spouse_id].full_name).strip()
+                    for spouse_id, _ in index.spouses(left_id)
+                    if fold(index.people[spouse_id].full_name).strip()
+                }
+                right_spouses = {
+                    fold(index.people[spouse_id].full_name).strip()
+                    for spouse_id, _ in index.spouses(right_id)
+                    if fold(index.people[spouse_id].full_name).strip()
+                }
+                spouse_match = bool(left_spouses & right_spouses)
+                evidence = []
+                if exact_dates:
+                    evidence.append("exact_birth_date")
+                if parent_matches and not parent_mismatch:
+                    evidence.append("matching_parent_names")
+                if spouse_match:
+                    evidence.append("matching_spouse_name")
+                if not evidence:
+                    continue
+                birth_pair = exact_dates[0] if exact_dates else None
+                fact_ids = [fact["fact_id"] for fact in left_births + right_births]
+                parent_details = {
+                    role: {
+                        "left": sorted(
+                            index.people[parent_id].first_name
+                            for parent_id in index.parents(left_id)
+                            if index.people[parent_id].gender == ("M" if role == "father" else "F")
+                            and index.people[parent_id].first_name
+                        ),
+                        "right": sorted(
+                            index.people[parent_id].first_name
+                            for parent_id in index.parents(right_id)
+                            if index.people[parent_id].gender == ("M" if role == "father" else "F")
+                            and index.people[parent_id].first_name
+                        ),
+                    }
+                    for role in ("father", "mother")
+                }
+                add(
+                    "possible_duplicate_person",
+                    [left_id, right_id],
+                    (
+                        f"{_person_name(index, left_id)} and "
+                        f"{_person_name(index, right_id)} may be duplicate records: their names "
+                        "and birth years are close, with "
+                        f"{', '.join(evidence).replace('_', ' ')}."
+                    ),
+                    severity="warning" if birth_pair or len(evidence) >= 2 else "info",
+                    fact_ids=fact_ids,
+                    details={
+                        "evidence": evidence,
+                        "birth_dates": [_date_text(fact) for fact in (left_births + right_births)],
+                        "parents": parent_details,
+                    },
+                )
 
     # Marriage-age and surname data are recorded on family units.
     couples_seen: set[tuple[int, int, int]] = set()

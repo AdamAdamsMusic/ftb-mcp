@@ -19,7 +19,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from . import consistency, queries
+from . import consistency, facts, queries
 from .db import FtbDatabase, FtbDatabaseError
 from .gedcom_import import open_gedcom
 from .graph import TreeIndex
@@ -327,7 +327,7 @@ def get_person(
         ).get(person_id, [])
 
     if "media" in sections:
-        profile["media"] = queries.media_for(db, [person_id], lang, 50)
+        profile["media"] = queries.media_for(db, lang, person_id=person_id, limit=50)
 
     return profile
 
@@ -376,13 +376,13 @@ def get_person_timeline(
 
     if include_family_events:
         families = queries.families_of(db, person_id)["as_spouse"]
-        for family_id, facts in queries.family_facts(db, families, lang).items():
-            for fact in facts:
+        for family_id, family_facts in queries.family_facts(db, families, lang).items():
+            for fact in family_facts:
                 entries.append({**fact, "subject": "family", "family_id": family_id})
 
         children = list(dict.fromkeys(index.children(person_id)))
-        for child_id, facts in queries.person_facts(db, children, lang, ["BIRT"]).items():
-            for fact in facts:
+        for child_id, child_facts in queries.person_facts(db, children, lang, ["BIRT"]).items():
+            for fact in child_facts:
                 entries.append(
                     {
                         **fact,
@@ -586,21 +586,107 @@ def get_citations(
 
 @mcp.tool(
     description=(
-        "Textual metadata for photos and documents: title, description, date and place. "
-        "Returns no image data, binary content or file paths -- descriptions of "
-        "scanned records often contain genealogical detail found nowhere else."
+        "Metadata for photos and documents, including title, description, date, place, "
+        "scanned-document status, image filename and dimensions, and linked people, facts "
+        "and families. Returns no image data, binary content or directory paths."
     )
 )
 def get_media_metadata(
-    person_id: int | None = None, limit: int = 25, language: str | None = None
+    person_id: int | None = None,
+    limit: int = 25,
+    offset: int = 0,
+    language: str | None = None,
 ) -> dict[str, Any]:
     lang = state.lang(language)
-    person_ids = None
     if person_id is not None:
         _person_or_error(state.index(lang), person_id)
-        person_ids = [person_id]
-    results = queries.media_for(state.database(), person_ids, lang, _clamp(limit))
-    return {"returned": len(results), "results": results}
+    results = queries.media_for(
+        state.database(), lang, person_id=person_id, limit=_clamp(limit), offset=max(0, offset)
+    )
+    return {"returned": len(results), "offset": max(0, offset), "results": results}
+
+
+@mcp.tool(
+    description=(
+        "Search life events and family events (marriages) across the whole tree by text in "
+        "the event description (e.g. an act number 'akt 78-1854'), by place text, GEDCOM tags "
+        "(BIRT, DEAT, MARR, ...), year range, and whether a scan/photo is attached to the "
+        "event. Text and place matching ignore case and diacritics. Use it to list everyone "
+        "with events in a village, find which facts cite a record, or find act-citing events "
+        "without an attached scan (text='akt', has_media=false)."
+    )
+)
+def search_facts(
+    text: str | None = None,
+    place: str | None = None,
+    tags: list[str] | None = None,
+    kind: str | None = None,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    has_media: bool | None = None,
+    limit: int = 25,
+    offset: int = 0,
+    language: str | None = None,
+) -> dict[str, Any]:
+    lang = state.lang(language)
+    try:
+        return facts.search_facts(
+            state.database(),
+            state.index(lang),
+            lang,
+            text=text,
+            place=place,
+            tags=tags,
+            kind=kind,
+            year_from=year_from,
+            year_to=year_to,
+            has_media=has_media,
+            limit=_clamp(limit),
+            offset=max(0, offset),
+        )
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@mcp.tool(
+    description=(
+        "One event by fact_id (from get_person, search_facts or check_consistency): date, "
+        "place, description, owner person or family (with spouses and children), notes, "
+        "source citations and ids of attached media. kind is 'individual' (default) or "
+        "'family'."
+    )
+)
+def get_fact(fact_id: int, kind: str = "individual", language: str | None = None) -> dict[str, Any]:
+    lang = state.lang(language)
+    try:
+        return facts.get_fact(state.database(), state.index(lang), lang, fact_id, kind)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@mcp.tool(
+    description=(
+        "People whose last-update time is on or after a date ('YYYY-MM-DD' or "
+        "'YYYY-MM-DDTHH:MM', local time; default the last 7 days), newest first, with change "
+        "and creation times. Family Tree Builder, MyHeritage sync and direct database edits "
+        "set this time; a bulk edit stamps every person it touched with the same time, so "
+        "group results by changed_at to see separate edit batches."
+    )
+)
+def list_recent_changes(
+    since: str | None = None, limit: int = 50, offset: int = 0, language: str | None = None
+) -> dict[str, Any]:
+    lang = state.lang(language)
+    try:
+        return facts.recent_changes(
+            state.database(),
+            state.index(lang),
+            since=since,
+            limit=_clamp(limit, 50),
+            offset=max(0, offset),
+        )
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(

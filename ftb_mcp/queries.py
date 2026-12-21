@@ -33,6 +33,7 @@ from .schema import (
     FAMILY_STATUS,
     FIELD_QUALIFIER_TYPES,
     GENDER,
+    ITEM_TYPE_FAMILY,
     ITEM_TYPE_FAMILY_FACT,
     ITEM_TYPE_INDIVIDUAL,
     ITEM_TYPE_INDIVIDUAL_FACT,
@@ -699,25 +700,65 @@ def search_places(
 
 
 def media_for(
-    db: FtbDatabase, person_ids: list[int] | None, lang: int, limit: int
+    db: FtbDatabase,
+    lang: int,
+    *,
+    person_id: int | None = None,
+    limit: int = 25,
+    offset: int = 0,
 ) -> list[dict[str, Any]]:
-    """Textual metadata for media items. Never returns binary data or image bytes."""
-    params: dict[str, Any] = {"lang": lang, "limit": limit}
-    joins = ""
-    where = ["m.delete_flag = 0"]
-
-    if person_ids:
-        names = ", ".join(f":p{i}" for i in range(len(person_ids)))
-        params.update({f"p{i}": pid for i, pid in enumerate(person_ids)})
-        params["itype"] = ITEM_TYPE_INDIVIDUAL
-        joins = """
-        JOIN media_item_to_item_connection mc
-          ON mc.media_item_id = m.media_item_id AND mc.delete_flag = 0
-        JOIN token_on_item t ON t.token_on_item_id = mc.external_token_on_item_id
+    """Return paginated media metadata and every live entity link, never binary data."""
+    has_images = db.scalar(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'media_item_auxiliary_images'"
+    )
+    image_cte = (
         """
-        where.append(f"t.item_type = :itype AND t.entity_id IN ({names})")
+        image_rows AS (
+            SELECT media_item_id, width, height, extension,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY media_item_id ORDER BY width * height DESC, width DESC
+                   ) AS rn
+            FROM media_item_auxiliary_images
+        )
+        """
+        if has_images
+        else ""
+    )
+    image_cte = f", {image_cte}" if has_images else ""
+    image_join = (
+        "LEFT JOIN image_rows im ON im.media_item_id = m.media_item_id AND im.rn = 1"
+        if has_images
+        else ""
+    )
+    image_fields = (
+        "im.width AS image_width, im.height AS image_height, im.extension AS image_extension,"
+        if has_images
+        else "NULL AS image_width, NULL AS image_height, NULL AS image_extension,"
+    )
+    has_scanned = db.has_column("media_item_main_data", "is_scanned_document")
+    scanned_field = "m.is_scanned_document" if has_scanned else "0 AS is_scanned_document"
+    params: dict[str, Any] = {"lang": lang, "limit": limit, "offset": offset}
+    if person_id is not None:
+        params["person_id"] = person_id
 
-    subject = "t.entity_id AS person_id," if person_ids else "NULL AS person_id,"
+    person_filter = ""
+    if person_id is not None:
+        person_filter = """
+            AND EXISTS (
+                SELECT 1 FROM links wanted
+                WHERE wanted.media_item_id = m.media_item_id
+                  AND (
+                    wanted.person_id = :person_id
+                    OR wanted.family_id IN (
+                        SELECT fc.family_id
+                        FROM family_individual_connection fc
+                        WHERE fc.individual_id = :person_id
+                          AND fc.individual_role_type IN (2, 3)
+                          AND fc.delete_flag = 0
+                    )
+                  )
+            )
+        """
     sql = f"""
     WITH {PLACES_CTE},
     ml AS (
@@ -726,40 +767,116 @@ def media_for(
                    PARTITION BY media_item_id ORDER BY {LANG_RANK.format(col="data_language")}
                ) AS rn
         FROM media_item_lang_data
+    ),
+    links AS (
+        SELECT mc.media_item_id, 'person' AS kind, NULL AS fact_id, NULL AS gedcom_tag,
+               i.individual_id AS person_id, NULL AS family_id
+        FROM media_item_to_item_connection mc
+        JOIN token_on_item t ON t.token_on_item_id = mc.external_token_on_item_id
+        JOIN individual_main_data i ON i.individual_id = t.entity_id AND i.delete_flag = 0
+        WHERE mc.delete_flag = 0 AND t.item_type = {ITEM_TYPE_INDIVIDUAL}
+        UNION ALL
+        SELECT mc.media_item_id, 'fact', f.individual_fact_id, f.token,
+               i.individual_id, NULL
+        FROM media_item_to_item_connection mc
+        JOIN token_on_item t ON t.token_on_item_id = mc.external_token_on_item_id
+        JOIN individual_fact_main_data f
+          ON f.individual_fact_id = t.entity_id AND f.delete_flag = 0
+        JOIN individual_main_data i ON i.individual_id = f.individual_id AND i.delete_flag = 0
+        WHERE mc.delete_flag = 0 AND t.item_type = {ITEM_TYPE_INDIVIDUAL_FACT}
+        UNION ALL
+        SELECT mc.media_item_id, 'family', NULL, NULL, NULL, f.family_id
+        FROM media_item_to_item_connection mc
+        JOIN token_on_item t ON t.token_on_item_id = mc.external_token_on_item_id
+        JOIN family_main_data f ON f.family_id = t.entity_id AND f.delete_flag = 0
+        WHERE mc.delete_flag = 0 AND t.item_type = {ITEM_TYPE_FAMILY}
+        UNION ALL
+        SELECT mc.media_item_id, 'family_fact', ff.family_fact_id, ff.token, NULL, f.family_id
+        FROM media_item_to_item_connection mc
+        JOIN token_on_item t ON t.token_on_item_id = mc.external_token_on_item_id
+        JOIN family_fact_main_data ff
+          ON ff.family_fact_id = t.entity_id AND ff.delete_flag = 0
+        JOIN family_main_data f ON f.family_id = ff.family_id AND f.delete_flag = 0
+        WHERE mc.delete_flag = 0 AND t.item_type = {ITEM_TYPE_FAMILY_FACT}
     )
-    SELECT DISTINCT {subject} m.media_item_id, m.date, m.sorted_date,
-           m.lower_bound_search_date, m.upper_bound_search_date,
-           ml.title, ml.description, pl.place AS place
-    FROM media_item_main_data m
-    {joins}
+    {image_cte},
+    page AS (
+        SELECT m.media_item_id
+        FROM media_item_main_data m
+        WHERE m.delete_flag = 0
+        {person_filter}
+        ORDER BY m.media_item_id
+        LIMIT :limit OFFSET :offset
+    )
+    SELECT m.media_item_id, m.date, m.sorted_date, m.lower_bound_search_date,
+           m.upper_bound_search_date, {scanned_field}, ml.title, ml.description,
+           pl.place AS place, {image_fields}
+           l.kind AS link_kind, l.fact_id, l.gedcom_tag, l.person_id, l.family_id
+    FROM page p
+    JOIN media_item_main_data m ON m.media_item_id = p.media_item_id
     LEFT JOIN ml ON ml.media_item_id = m.media_item_id AND ml.rn = 1
     LEFT JOIN places pl ON pl.place_id = m.place_id AND pl.rn = 1
-    WHERE {" AND ".join(where)}
-    ORDER BY m.media_item_id
-    LIMIT :limit
+    {image_join}
+    LEFT JOIN links l ON l.media_item_id = m.media_item_id
+    ORDER BY m.media_item_id, l.kind, l.fact_id, l.family_id
     """
 
-    results = []
+    results: list[dict[str, Any]] = []
+    by_id: dict[int, dict[str, Any]] = {}
     for row in db.query(sql, params):
-        title = clean_text(row["title"])
-        description = clean_text(row["description"])
-        if not title and not description:
-            continue
-        entry = {
-            "media_item_id": row["media_item_id"],
-            "title": title or None,
-            "description": description or None,
-            "date": norm_date(
-                row["date"],
-                row["sorted_date"],
-                row["lower_bound_search_date"],
-                row["upper_bound_search_date"],
-            ),
-            "place": row["place"] or None,
-        }
-        if row["person_id"] is not None:
-            entry["person_id"] = row["person_id"]
-        results.append(entry)
+        media_id = row["media_item_id"]
+        entry = by_id.get(media_id)
+        if entry is None:
+            title = clean_text(row["title"])
+            description = clean_text(row["description"])
+            image = None
+            if row["image_width"] is not None:
+                extension = clean_text(row["image_extension"])
+                image = {
+                    "file": f"P{media_id}_{row['image_width']}_{row['image_height']}.{extension}",
+                    "width": row["image_width"],
+                    "height": row["image_height"],
+                }
+            entry = {
+                "media_item_id": media_id,
+                "title": title or None,
+                "description": description or None,
+                "date": norm_date(
+                    row["date"],
+                    row["sorted_date"],
+                    row["lower_bound_search_date"],
+                    row["upper_bound_search_date"],
+                ),
+                "place": row["place"] or None,
+                "is_scanned_document": bool(row["is_scanned_document"]),
+                "image": image,
+                "linked_to": [],
+            }
+            by_id[media_id] = entry
+            results.append(entry)
+
+        if row["link_kind"] == "person":
+            linked = {"kind": "person", "person_id": row["person_id"]}
+        elif row["link_kind"] == "fact":
+            linked = {
+                "kind": "fact",
+                "fact_id": row["fact_id"],
+                "gedcom_tag": row["gedcom_tag"],
+                "person_id": row["person_id"],
+            }
+        elif row["link_kind"] == "family":
+            linked = {"kind": "family", "family_id": row["family_id"]}
+        elif row["link_kind"] == "family_fact":
+            linked = {
+                "kind": "family_fact",
+                "fact_id": row["fact_id"],
+                "gedcom_tag": row["gedcom_tag"],
+                "family_id": row["family_id"],
+            }
+        else:
+            linked = None
+        if linked is not None:
+            entry["linked_to"].append(linked)
     return results
 
 

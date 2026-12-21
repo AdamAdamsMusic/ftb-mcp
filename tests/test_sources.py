@@ -371,3 +371,43 @@ def test_delete_source_refuses_cited_or_attached_and_deletes_unused(project: Pat
         assert con.execute("PRAGMA foreign_key_check").fetchall() == []
     finally:
         con.close()
+
+
+def test_set_citation_changes_page_and_description_and_stamps_the_owner(project: Path) -> None:
+    s = _session(project)
+    source = s.add_source("Serniki akta")
+    bare = s.add_citation(source, "individual_fact", 1, page="19/1813")
+    described = s.add_citation(source, "person", 3, description="stary opis")
+    s.commit(check_running=False)
+
+    s = _session(project)
+    s.set_citation(bare, page="19/1813, skan 8", description="AP Lublin 35/1838/0/1/4, skan 8")
+    s.set_citation(described, description="nowy opis", confidence=3)
+    owner = s.db.execute(
+        "SELECT individual_id FROM individual_fact_main_data WHERE individual_fact_id=1"
+    ).fetchone()[0]
+    assert {owner, 3} <= s.touched
+    with pytest.raises(edit.EditError):
+        s.set_citation(bare)
+    with pytest.raises(edit.EditError):
+        s.set_citation(999999, page="x")
+    s.commit(check_running=False)
+
+    con = sqlite3.connect(project)
+    try:
+        assert con.execute(
+            "SELECT page, source_id FROM citation_main_data WHERE citation_id=?", (bare,)
+        ).fetchone() == ("19/1813, skan 8", source)
+        assert con.execute(
+            "SELECT data_language, description FROM citation_lang_data WHERE citation_id=?",
+            (bare,),
+        ).fetchall() == [(edit.POLISH, "AP Lublin 35/1838/0/1/4, skan 8")]
+        assert con.execute(
+            "SELECT confidence FROM citation_main_data WHERE citation_id=?", (described,)
+        ).fetchone() == (3,)
+        assert con.execute(
+            "SELECT description FROM citation_lang_data WHERE citation_id=?", (described,)
+        ).fetchall() == [("nowy opis",)]
+        assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        con.close()

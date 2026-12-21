@@ -547,6 +547,7 @@ async def test_source_operations_chain_refs_preview_then_apply(write_tree):
             "description": "akt urodzenia",
             "ref": "c",
         },
+        {"op": "set_citation", "citation_id": "$c", "page": "akt 1-1735, skan 3"},
     ]
 
     preview = await call("edit_tree", operations=operations)
@@ -580,7 +581,7 @@ async def test_source_operations_chain_refs_preview_then_apply(write_tree):
             "FROM citation_main_data WHERE citation_id=?",
             (citation,),
         ).fetchone()
-        assert row[:3] == ("akt 1-1735", 4, source)
+        assert row[:3] == ("akt 1-1735, skan 3", 4, source)
         token = con.execute(
             "SELECT token_on_item_id FROM individual_fact_main_data WHERE individual_fact_id=1"
         ).fetchone()[0]
@@ -619,6 +620,10 @@ async def test_source_operations_chain_refs_preview_then_apply(write_tree):
                 }
             ],
             "source 999 not found",
+        ),
+        (
+            [{"op": "set_citation", "citation_id": 1}],
+            "give at least one of page, description, confidence",
         ),
     ],
 )

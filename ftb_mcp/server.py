@@ -845,6 +845,7 @@ _OPERATION_FIELDS: dict[str, tuple[str, ...]] = {
     "add_source": ("title",),
     "set_source": ("source_id",),
     "add_citation": ("source_id", "kind", "target_id"),
+    "set_citation": ("citation_id",),
     "merge_sources": ("keep_source_id", "drop_source_id"),
     "delete_source": ("source_id",),
 }
@@ -891,6 +892,13 @@ def _validate_operations(operations: list[dict[str, Any]]) -> list[dict[str, Any
                 raise ToolError(
                     f"operation {index} (add_citation): kind must be one of {', '.join(kinds)}"
                 )
+        if name == "set_citation" and not any(
+            field in op for field in ("page", "description", "confidence")
+        ):
+            raise ToolError(
+                f"operation {index} (set_citation): give at least one of page, description, "
+                "confidence"
+            )
     return operations
 
 
@@ -912,6 +920,7 @@ _ID_FIELDS = frozenset(
         "target_id",
         "keep_source_id",
         "drop_source_id",
+        "citation_id",
     }
 )
 
@@ -1031,6 +1040,13 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
             description=op.get("description", ""),
             confidence=op.get("confidence"),
         )
+    elif name == "set_citation":
+        session.set_citation(
+            op["citation_id"],
+            page=op.get("page"),
+            description=op.get("description"),
+            confidence=op.get("confidence"),
+        )
     elif name == "merge_sources":
         session.merge_sources(op["keep_source_id"], op["drop_source_id"])
     elif name == "delete_source":
@@ -1077,6 +1093,8 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         "{op:'add_citation', source_id, kind:'person'|'family'|'individual_fact'|"
         "'family_fact', target_id, page?, description?, confidence? (0-4, default 4 direct "
         "and primary), ref?}, "
+        "{op:'set_citation', citation_id, page?, description?, confidence?} (change an "
+        "existing citation; source and cited record stay), "
         "{op:'merge_sources', keep_source_id, drop_source_id} (only when every non-empty "
         "field of the dropped source equals or is contained in the kept one; moves its "
         "citations, notes and media, then deletes it), "

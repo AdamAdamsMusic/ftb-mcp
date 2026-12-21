@@ -920,6 +920,91 @@ class Session:
         self.log.append(f"{kind} {target_id}: added citation {citation_id} from source {source_id}")
         return citation_id
 
+    def set_citation(
+        self,
+        citation_id: int,
+        *,
+        page: str | None = None,
+        description: str | None = None,
+        confidence: int | None = None,
+    ) -> None:
+        """Change a citation's page, Polish description or confidence; the source and the
+        cited record stay. A description is written to the Polish row (created if missing)."""
+        if page is None and description is None and confidence is None:
+            raise EditError("give at least one of page, description, confidence")
+        if confidence is not None and (
+            isinstance(confidence, bool)
+            or not isinstance(confidence, int)
+            or not -1 <= confidence <= 4
+        ):
+            raise EditError("confidence must be an integer from -1 to 4")
+        (token,) = self._one(
+            "SELECT external_token_on_item_id FROM citation_main_data "
+            "WHERE citation_id=? AND delete_flag=0",
+            (citation_id,),
+        )
+        changes: dict[str, object] = {}
+        if page is not None:
+            changes["page"] = page
+        if confidence is not None:
+            changes["confidence"] = confidence
+        if changes:
+            self.db.execute(
+                f"UPDATE citation_main_data SET {', '.join(f'{n}=?' for n in changes)} "
+                "WHERE citation_id=?",
+                (*changes.values(), citation_id),
+            )
+        if description is not None:
+            updated = self.db.execute(
+                "UPDATE citation_lang_data SET description=? "
+                "WHERE citation_id=? AND data_language=?",
+                (description, citation_id, POLISH),
+            ).rowcount
+            if not updated:
+                self.db.execute(
+                    "INSERT INTO citation_lang_data (citation_id, data_language, description) "
+                    "VALUES (?,?,?)",
+                    (citation_id, POLISH, description),
+                )
+            changes["description"] = description
+        self.touched.update(self._citation_owners(token))
+        shown = ", ".join(f"{name}={value!r}" for name, value in changes.items())
+        self.log.append(f"citation {citation_id}: {shown}")
+
+    def _citation_owners(self, token: int | None) -> list[int]:
+        """People whose record, family or fact holds ``token`` (the citation's owner)."""
+        if token is None:
+            return []
+        row = self.db.execute(
+            "SELECT individual_id FROM individual_main_data WHERE token_on_item_id=?", (token,)
+        ).fetchone()
+        if row:
+            return [row[0]]
+        row = self.db.execute(
+            "SELECT individual_fact_id FROM individual_fact_main_data WHERE token_on_item_id=?",
+            (token,),
+        ).fetchone()
+        if row:
+            return self._people_of_fact("individual", row[0])
+        row = self.db.execute(
+            "SELECT family_fact_id FROM family_fact_main_data WHERE token_on_item_id=?", (token,)
+        ).fetchone()
+        if row:
+            return self._people_of_fact("family", row[0])
+        row = self.db.execute(
+            "SELECT family_id FROM family_main_data WHERE token_on_item_id=?", (token,)
+        ).fetchone()
+        if row is None:
+            return []
+        return [
+            r[0]
+            for r in self.db.execute(
+                "SELECT individual_id FROM family_individual_connection WHERE family_id=? "
+                "AND delete_flag=0 AND individual_role_type IN (2,3)",
+                (row[0],),
+            )
+        ]
+
     def merge_sources(self, keep: int, drop: int) -> None:
         """Merge source ``drop`` into ``keep`` when drop adds no text keep lacks; delete drop.
 

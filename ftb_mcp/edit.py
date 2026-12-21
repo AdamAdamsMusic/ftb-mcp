@@ -525,7 +525,8 @@ class Session:
         }
         return {
             "token": row[0],
-            "type": row[1] or "",
+            # FTB writes fact_type either '' or the tag itself for standard events
+            "type": "" if (row[1] or "") == row[0] else row[1] or "",
             "age": row[2] or "",
             "date": row[3] or b"",
             "place_id": row[4],

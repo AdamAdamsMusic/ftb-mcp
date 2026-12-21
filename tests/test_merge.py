@@ -253,10 +253,10 @@ def test_merge_families_after_merging_the_couple(project: Path) -> None:
         )
     )
     assert children.count(5) == 1 and 99 in children
-    assert (
-        con.execute(
-            "SELECT family_id FROM family_fact_main_data WHERE family_fact_id=7001"
-        ).fetchone()[0]
-        == 3
-    )
+    # the duplicate marriage (fact_type '' vs 'MARR', same date) folds into family 3's
+    assert report["facts_folded"] == [{"tag": "MARR", "fact": 7001, "into": 3}]
+    marriages = con.execute(
+        "SELECT count(*) FROM family_fact_main_data WHERE family_id=3 AND token='MARR'"
+    ).fetchone()[0]
+    assert marriages == 1
     assert con.execute("PRAGMA foreign_key_check").fetchall() == []

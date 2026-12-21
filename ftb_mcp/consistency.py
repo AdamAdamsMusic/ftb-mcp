@@ -310,6 +310,20 @@ def _same_surname_or_gender_form(left: str, right: str) -> bool:
     return fold(left).strip() == fold(right).strip() or _polish_gender_pair(left, right)
 
 
+def _surname_parts(value: str) -> list[str]:
+    """The whole surname plus each recorded alternative: parts split at '/', ',', ' vel ',
+    hyphens, brackets and spaces, without '?' marks ('Pawelec/Grot?' -> Pawelec, Grot)."""
+    value = value.replace("?", "").strip()
+    if not value:
+        return []
+    parts = re.split(r"\s*[/,()\-]\s*|\s+vel\s+|\s+", value)
+    return list(dict.fromkeys([value, *(part for part in parts if part)]))
+
+
+def _surnames_overlap(left: list[str], right: list[str]) -> bool:
+    return any(_same_surname_or_gender_form(a, b) for a in left for b in right)
+
+
 def _edit_distance(left: str, right: str, cutoff: int = 2) -> int:
     if left == right:
         return 0
@@ -1005,22 +1019,23 @@ def check_consistency(
             if not starts:
                 undated = True
                 break
-            surname = re.sub(r"\s*\(.*?\)", "", husbands[0].last_name).strip()
+            surname = husbands[0].last_name.strip()
             marriages.append((min(starts), surname, husbands[0].person_id))
         if undated or not marriages:
             continue
         marriages.sort()
         last_surname = marriages[-1][1]
         earlier = [surname for _, surname, _ in marriages[:-1]]
-        former_words = re.split(r"[,\s]+", woman.former_name or "")
+        former_parts = _surname_parts(woman.former_name or "")
         missing = [
             surname
             for surname in earlier
-            if not any(_same_surname_or_gender_form(surname, word) for word in former_words if word)
+            if not _surnames_overlap(_surname_parts(surname), former_parts)
         ]
-        # a double-barrelled married surname ('Wysok-Kloc') counts when one part matches
-        parts = [woman.married_surname, *re.split(r"\s*-\s*", woman.married_surname)]
-        if any(_same_surname_or_gender_form(part, last_surname) for part in parts) and not missing:
+        # any recorded alternative counts: 'Wysok-Kloc' for Kloc, 'Kolan / Kolano' for Kolano,
+        # 'Dragański vel Grabowski' for Grabowska, 'Jaksim (Jaxim)' for Jaksim
+        married_parts = _surname_parts(woman.married_surname)
+        if _surnames_overlap(married_parts, _surname_parts(last_surname)) and not missing:
             continue
         add(
             "married_surname_mismatch",

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import unicodedata
 
-from ftb_mcp.consistency import check_consistency
+import pytest
+
+from ftb_mcp.consistency import _surname_parts, _surnames_overlap, check_consistency
 from ftb_mcp.gedcom_import import open_gedcom
 from ftb_mcp.graph import TreeIndex
 
@@ -432,3 +434,19 @@ def test_married_surname_follows_the_order_of_marriages(tmp_path):
         assert "Lis" not in found
     finally:
         db.close()
+
+
+@pytest.mark.parametrize(
+    ("married", "husband", "matches"),
+    [
+        ("Wysok-Kloc", "Kloc", True),
+        ("Kolan", "Kolan / Kolano", True),
+        ("Grabowska", "Dragański vel Grabowski", True),
+        ("Jaksim (Jaxim)", "Jaksim", True),
+        ("Kowal", "Kowalska", False),
+        ("Lehr-Spławińska", "Oleszczuk", False),
+        ("", "Kloc", False),
+    ],
+)
+def test_married_surname_alternatives(married, husband, matches):
+    assert _surnames_overlap(_surname_parts(married), _surname_parts(husband)) is matches

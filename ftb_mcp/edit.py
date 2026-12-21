@@ -566,9 +566,13 @@ class Session:
             )
         ]
 
-    def set_name(self, person: int, data_set: int | None = None, **fields: str) -> None:
+    def set_name(
+        self, person: int, data_set: int | None = None, *, language: int = POLISH, **fields: str
+    ) -> None:
         """Set name fields on one name set of ``person`` (default: the main set, which FTB
-        shows as the name) in every language row of that set."""
+        shows as the name) in its ``language`` row. A row in another language changes only
+        where it held the same text as that row, so a distinct translation or spelling
+        (``Kafkova`` next to ``Kafková``) is kept."""
         unknown = set(fields) - set(self.NAME_FIELDS)
         if unknown or not fields:
             raise EditError(f"name fields must be among {', '.join(self.NAME_FIELDS)}")
@@ -578,13 +582,27 @@ class Session:
         data_set = sets[0] if data_set is None else data_set
         if data_set not in sets:
             raise EditError(f"name set {data_set} does not belong to person {person}")
-        columns = ", ".join(f"{name}=?" for name in fields)
-        cur = self.db.execute(
-            f"UPDATE individual_lang_data SET {columns} WHERE individual_data_set_id=?",
-            (*fields.values(), data_set),
-        )
-        if cur.rowcount == 0:
-            raise EditError(f"name set {data_set} has no name rows")
+        names = list(fields)
+        rows = self.db.execute(
+            f"SELECT individual_lang_data_id, data_language, {', '.join(names)} "
+            "FROM individual_lang_data WHERE individual_data_set_id=?",
+            (data_set,),
+        ).fetchall()
+        main = next((r for r in rows if r[1] == language), None)
+        if main is None:
+            raise EditError(f"name set {data_set} has no row in language {language}")
+        for row in rows:
+            changes = {
+                name: fields[name]
+                for i, name in enumerate(names)
+                if row is main or (row[2 + i] or "") == (main[2 + i] or "")
+            }
+            if changes:
+                self.db.execute(
+                    f"UPDATE individual_lang_data SET {', '.join(f'{n}=?' for n in changes)} "
+                    "WHERE individual_lang_data_id=?",
+                    (*changes.values(), row[0]),
+                )
         self.touched.add(person)
         shown = ", ".join(f"{name}={value!r}" for name, value in fields.items())
         self.log.append(f"person {person}: name set {data_set}: {shown}")

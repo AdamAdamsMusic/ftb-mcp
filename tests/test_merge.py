@@ -399,16 +399,26 @@ def test_names_covered(drop: tuple, keep: tuple, covered: bool) -> None:
     assert edit.Session._names_covered({drop}, {keep}) is covered
 
 
-def test_set_name_changes_every_language_row_of_the_main_set(project: Path) -> None:
+def test_set_name_keeps_distinct_spellings_in_other_languages(project: Path) -> None:
+    # person 2: Czech row Anna Kafková (married Herdová), English row Anna Kafkova (none)
     s = _session(project)
-    s.set_name(2, married_surname="Herdová", former_name="Nováková")
+    s.set_name(2, language=20, first_name="Hana", married_surname="Nováková")
     s.commit(check_running=False)
     con = sqlite3.connect(project)
     rows = con.execute(
-        "SELECT data_language, first_name, married_surname, former_name FROM individual_lang_data "
+        "SELECT data_language, first_name, last_name, married_surname FROM individual_lang_data "
         "WHERE individual_data_set_id=2 ORDER BY data_language"
     ).fetchall()
-    assert rows == [(0, "Anna", "Herdová", "Nováková"), (20, "Anna", "Herdová", "Nováková")]
+    # the first name was the same in both rows, so both change; the English row had no
+    # married surname (unlike the Czech one), so it keeps its own value
+    assert rows == [(0, "Hana", "Kafkova", ""), (20, "Hana", "Kafková", "Nováková")]
+
+
+def test_set_name_needs_a_row_in_the_language(project: Path) -> None:
+    s = _session(project)
+    with pytest.raises(edit.EditError, match="no row in language 16"):
+        s.set_name(2, married_surname="Nováková")
+    s.rollback()
 
 
 def test_remove_name_set_keeps_the_main_name(project: Path) -> None:
@@ -427,7 +437,7 @@ def test_remove_name_set_keeps_the_main_name(project: Path) -> None:
     with pytest.raises(edit.EditError):
         s.remove_name_set(2, 2)
     with pytest.raises(edit.EditError):
-        s.set_name(2, nonsense="x")
+        s.set_name(2, language=20, nonsense="x")
     s.remove_name_set(2, alternate)
     s.commit(check_running=False)
     con = sqlite3.connect(project)

@@ -411,3 +411,59 @@ def test_set_citation_changes_page_and_description_and_stamps_the_owner(project:
         assert con.execute("PRAGMA foreign_key_check").fetchall() == []
     finally:
         con.close()
+
+
+def test_move_citation_reattaches_to_a_fact_and_stamps_both_owners(project: Path) -> None:
+    s = _session(project)
+    source = s.add_source("Cmentarz")
+    citation = s.add_citation(source, "person", 3, page="grób 12", description="nagrobek")
+    s.commit(check_running=False)
+
+    s = _session(project)
+    fact_owner = s.db.execute(
+        "SELECT individual_id FROM individual_fact_main_data WHERE individual_fact_id=1"
+    ).fetchone()[0]
+    s.move_citation(citation, "individual_fact", 1)
+    assert {3, fact_owner} <= s.touched
+    with pytest.raises(edit.EditError, match="already on"):
+        s.move_citation(citation, "individual_fact", 1)
+    with pytest.raises(edit.EditError, match="not found"):
+        s.move_citation(citation, "individual_fact", 999999)
+    with pytest.raises(edit.EditError, match="kind must be"):
+        s.move_citation(citation, "note", 1)
+    s.commit(check_running=False)
+
+    con = sqlite3.connect(project)
+    try:
+        token = con.execute(
+            "SELECT token_on_item_id FROM individual_fact_main_data WHERE individual_fact_id=1"
+        ).fetchone()[0]
+        assert con.execute(
+            "SELECT source_id, page, external_token_on_item_id FROM citation_main_data "
+            "WHERE citation_id=?",
+            (citation,),
+        ).fetchone() == (source, "grób 12", token)
+        assert con.execute(
+            "SELECT description FROM citation_lang_data WHERE citation_id=?", (citation,)
+        ).fetchall() == [("nagrobek",)]
+        assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        con.close()
+
+
+def test_set_deceased_flips_is_alive_and_skips_unchanged(project: Path) -> None:
+    s = _session(project)
+    s.db.execute("UPDATE individual_main_data SET is_alive=3 WHERE individual_id=3")
+    s.set_deceased(3)
+    s.set_deceased(3)
+    assert s.log == ["person 3: deceased (is_alive 3 -> 2)"]
+    with pytest.raises(edit.EditError):
+        s.set_deceased(999999)
+    s.commit(check_running=False)
+    con = sqlite3.connect(project)
+    try:
+        assert con.execute(
+            "SELECT is_alive FROM individual_main_data WHERE individual_id=3"
+        ).fetchone() == (2,)
+    finally:
+        con.close()

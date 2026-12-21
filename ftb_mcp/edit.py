@@ -351,6 +351,22 @@ class Session:
         self.log.append(f"added person {person}: {first_name} {last_name}")
         return person
 
+    def set_deceased(self, person: int, deceased: bool = True) -> None:
+        """Mark a person deceased (FTB is_alive 2) or living (3), as FTB's checkbox does."""
+        (current,) = self._one(
+            "SELECT is_alive FROM individual_main_data WHERE individual_id=? AND delete_flag=0",
+            (person,),
+        )
+        value = 2 if deceased else 3
+        if current == value:
+            return
+        self.db.execute(
+            "UPDATE individual_main_data SET is_alive=? WHERE individual_id=?", (value, person)
+        )
+        self.touched.add(person)
+        state = "deceased" if deceased else "living"
+        self.log.append(f"person {person}: {state} (is_alive {current} -> {value})")
+
     def _link(self, family: int, person: int, role: int) -> None:
         self.db.execute(
             "INSERT INTO family_individual_connection (delete_flag, create_timestamp, family_id, "
@@ -861,37 +877,7 @@ class Session:
             is None
         ):
             raise EditError(f"source {source_id} not found")
-        if kind == "person":
-            table, key, item_type = "individual_main_data", "individual_id", 1
-        elif kind == "family":
-            table, key, item_type = "family_main_data", "family_id", 2
-        elif kind == "individual_fact":
-            table, key, item_type = "individual_fact_main_data", "individual_fact_id", 3
-        else:
-            table, key, item_type = "family_fact_main_data", "family_fact_id", 4
-        row = self.db.execute(
-            f"SELECT token_on_item_id FROM {table} WHERE {key}=?", (target_id,)
-        ).fetchone()
-        if row is None:
-            raise EditError(f"{kind} {target_id} not found")
-        token = row[0]
-        if token is None:
-            token = self._main_token(table, key, target_id, item_type)
-        if kind == "person":
-            owners = [target_id]
-        elif kind == "family":
-            owners = [
-                r[0]
-                for r in self.db.execute(
-                    "SELECT individual_id FROM family_individual_connection WHERE family_id=? "
-                    "AND delete_flag=0 AND individual_role_type IN (2,3)",
-                    (target_id,),
-                )
-            ]
-        elif kind == "individual_fact":
-            owners = self._people_of_fact("individual", target_id)
-        else:
-            owners = self._people_of_fact("family", target_id)
+        token, owners = self._citation_target(kind, target_id)
         citation_id = self._next_id(7)
         used_confidence = 4 if confidence is None else confidence
         self.db.execute(
@@ -1004,6 +990,63 @@ class Session:
                 (row[0],),
             )
         ]
+
+    def _citation_target(self, kind: str, target_id: int) -> tuple[int, list[int]]:
+        """Main-row token of a person, family or fact (created if missing) and its people."""
+        if kind not in self.CITATION_KINDS:
+            raise EditError(f"kind must be one of {', '.join(self.CITATION_KINDS)}")
+        if kind == "person":
+            table, key, item_type = "individual_main_data", "individual_id", 1
+        elif kind == "family":
+            table, key, item_type = "family_main_data", "family_id", 2
+        elif kind == "individual_fact":
+            table, key, item_type = "individual_fact_main_data", "individual_fact_id", 3
+        else:
+            table, key, item_type = "family_fact_main_data", "family_fact_id", 4
+        row = self.db.execute(
+            f"SELECT token_on_item_id FROM {table} WHERE {key}=? AND delete_flag=0", (target_id,)
+        ).fetchone()
+        if row is None:
+            raise EditError(f"{kind} {target_id} not found")
+        token = row[0]
+        if token is None:
+            token = self._main_token(table, key, target_id, item_type)
+        if kind == "person":
+            owners = [target_id]
+        elif kind == "family":
+            owners = [
+                r[0]
+                for r in self.db.execute(
+                    "SELECT individual_id FROM family_individual_connection WHERE family_id=? "
+                    "AND delete_flag=0 AND individual_role_type IN (2,3)",
+                    (target_id,),
+                )
+            ]
+        elif kind == "individual_fact":
+            owners = self._people_of_fact("individual", target_id)
+        else:
+            owners = self._people_of_fact("family", target_id)
+        return token, owners
+
+    def move_citation(self, citation_id: int, kind: str, target_id: int) -> None:
+        """Re-attach a citation to another person, family or fact; its source, page and
+        description stay. Old and new owners are stamped so the change publishes."""
+        (old_token,) = self._one(
+            "SELECT external_token_on_item_id FROM citation_main_data "
+            "WHERE citation_id=? AND delete_flag=0",
+            (citation_id,),
+        )
+        token, owners = self._citation_target(kind, target_id)
+        if token == old_token:
+            raise EditError(f"citation {citation_id} is already on {kind} {target_id}")
+        old_owners = self._citation_owners(old_token)
+        self.db.execute(
+            "UPDATE citation_main_data SET external_token_on_item_id=? WHERE citation_id=?",
+            (token, citation_id),
+        )
+        self.touched.update(old_owners)
+        self.touched.update(owners)
+        self.log.append(f"citation {citation_id}: moved to {kind} {target_id}")
 
     def merge_sources(self, keep: int, drop: int) -> None:
         """Merge source ``drop`` into ``keep`` when drop adds no text keep lacks; delete drop.

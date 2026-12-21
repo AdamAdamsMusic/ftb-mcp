@@ -831,6 +831,7 @@ _OPERATION_FIELDS: dict[str, tuple[str, ...]] = {
     "add_fact": ("person_id", "tag"),
     "add_family_fact": ("family_id", "tag"),
     "add_person": ("first_name", "last_name", "gender"),
+    "set_deceased": ("person_id",),
     "add_family": ("husband_id", "wife_id"),
     "link_child": ("family_id", "person_id"),
     "set_name": ("person_id",),
@@ -846,6 +847,7 @@ _OPERATION_FIELDS: dict[str, tuple[str, ...]] = {
     "set_source": ("source_id",),
     "add_citation": ("source_id", "kind", "target_id"),
     "set_citation": ("citation_id",),
+    "move_citation": ("citation_id", "kind", "target_id"),
     "merge_sources": ("keep_source_id", "drop_source_id"),
     "delete_source": ("source_id",),
 }
@@ -892,6 +894,11 @@ def _validate_operations(operations: list[dict[str, Any]]) -> list[dict[str, Any
                 raise ToolError(
                     f"operation {index} (add_citation): kind must be one of {', '.join(kinds)}"
                 )
+        if name == "set_deceased" and not isinstance(op.get("deceased", True), bool):
+            raise ToolError(f"operation {index} (set_deceased): deceased must be true or false")
+        if name == "move_citation" and op["kind"] not in edit.Session.CITATION_KINDS:
+            kinds = ", ".join(edit.Session.CITATION_KINDS)
+            raise ToolError(f"operation {index} (move_citation): kind must be one of {kinds}")
         if name == "set_citation" and not any(
             field in op for field in ("page", "description", "confidence")
         ):
@@ -980,6 +987,8 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
             aka=op.get("aka", ""),
             deceased=op.get("deceased", True),
         )
+    elif name == "set_deceased":
+        session.set_deceased(op["person_id"], op.get("deceased", True))
     elif name == "add_family":
         created = session.add_family(op["husband_id"], op["wife_id"], op.get("status", 3))
     elif name == "link_child":
@@ -1047,6 +1056,8 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
             description=op.get("description"),
             confidence=op.get("confidence"),
         )
+    elif name == "move_citation":
+        session.move_citation(op["citation_id"], op["kind"], op["target_id"])
     elif name == "merge_sources":
         session.merge_sources(op["keep_source_id"], op["drop_source_id"])
     elif name == "delete_source":
@@ -1095,6 +1106,9 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         "and primary), ref?}, "
         "{op:'set_citation', citation_id, page?, description?, confidence?} (change an "
         "existing citation; source and cited record stay), "
+        "{op:'move_citation', citation_id, kind:'person'|'family'|'individual_fact'|"
+        "'family_fact', target_id} (re-attach a citation; source, page and description stay), "
+        "{op:'set_deceased', person_id, deceased? (default true; false marks living)}, "
         "{op:'merge_sources', keep_source_id, drop_source_id} (only when every non-empty "
         "field of the dropped source equals or is contained in the kept one; moves its "
         "citations, notes and media, then deletes it), "

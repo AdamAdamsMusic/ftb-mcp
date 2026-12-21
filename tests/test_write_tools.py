@@ -625,6 +625,14 @@ async def test_source_operations_chain_refs_preview_then_apply(write_tree):
             [{"op": "set_citation", "citation_id": 1}],
             "give at least one of page, description, confidence",
         ),
+        (
+            [{"op": "move_citation", "citation_id": 1, "kind": "note", "target_id": 1}],
+            "kind must be one of",
+        ),
+        (
+            [{"op": "set_deceased", "person_id": 1, "deceased": "tak"}],
+            "deceased must be true or false",
+        ),
     ],
 )
 async def test_source_operations_refuse_invalid_input_and_write_nothing(

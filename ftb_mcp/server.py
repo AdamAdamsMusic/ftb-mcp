@@ -835,6 +835,14 @@ def _validate_operations(operations: list[dict[str, Any]]) -> list[dict[str, Any
             raise ToolError(
                 f"operation {index} (set_description): mode must be 'replace' or 'append'"
             )
+        if name == "set_name":
+            if not isinstance(op.get("language", edit.POLISH), int) or isinstance(
+                op.get("language"), bool
+            ):
+                raise ToolError(f"operation {index} (set_name): language must be an integer")
+            if not any(field in op for field in edit.Session.NAME_FIELDS):
+                choices = ", ".join(edit.Session.NAME_FIELDS)
+                raise ToolError(f"operation {index} (set_name): give at least one of {choices}")
     return operations
 
 

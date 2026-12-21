@@ -380,6 +380,34 @@ def test_married_surname_follows_the_order_of_marriages(tmp_path):
 1 WIFE @I43@
 1 MARR
 2 DATE 1805
+0 @I46@ INDI
+1 NAME Zofia /Bąk/
+1 SEX F
+1 BIRT
+2 DATE 1800
+1 DEAT
+2 DATE 1850
+0 @I47@ INDI
+1 NAME Jan /Wiśniewski/
+1 SEX M
+0 @I48@ INDI
+1 NAME Ewa /Nowak/
+1 SEX F
+1 BIRT
+2 DATE 1980
+0 @I49@ INDI
+1 NAME Piotr /Lis/
+1 SEX M
+0 @F44@ FAM
+1 HUSB @I47@
+1 WIFE @I46@
+1 MARR
+2 DATE 1820
+0 @F45@ FAM
+1 HUSB @I49@
+1 WIFE @I48@
+1 MARR
+2 DATE 2005
 """.encode()
     path = tmp_path / "married-names.ged"
     path.write_bytes(GEDCOM.rsplit(b"0 TRLR", 1)[0] + additions + b"0 TRLR\n")
@@ -387,14 +415,20 @@ def test_married_surname_follows_the_order_of_marriages(tmp_path):
     try:
         index = TreeIndex(db, lang=0)
         result = check_consistency(db, index, 0, checks=["married_surname_mismatch"], limit=100)
-        rows = result["results"]
-        # only Magdalena: notation in the married surname and Mazurek missing from former;
-        # Anna (Kowalska after Kowalski, former Mazur) follows the convention
-        assert len(rows) == 1
-        assert rows[0]["details"] == {
+        found = {
+            row["details"]["expected_married_surname"]: row["details"] for row in result["results"]
+        }
+        # Magdalena: notation in the married surname and Mazurek missing from former;
+        # Zofia (born 1800, deceased): married surname empty;
+        # Anna (Kowalska after Kowalski, former Mazur) follows the convention and Ewa (born
+        # 1980) may keep her own name
+        assert found["Woźniak"] == {
             "expected_married_surname": "Woźniak",
             "expected_former_surnames": ["Mazurek"],
             "missing_former_surnames": ["Mazurek"],
         }
+        assert found["Wiśniewski"]["missing_former_surnames"] == []
+        assert "Kowalski" not in found
+        assert "Lis" not in found
     finally:
         db.close()

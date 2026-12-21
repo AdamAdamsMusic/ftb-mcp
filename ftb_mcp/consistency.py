@@ -972,11 +972,16 @@ def check_consistency(
 
     # Married surnames follow the recorded marriages: the last husband's surname in
     # married_surname, the earlier husbands' in former_name. Marriages are ordered by
-    # marriage date, else by the first child's birth; a woman with an undated marriage or an
-    # empty married surname is skipped.
+    # marriage date, else by the first child's birth; a woman with an undated marriage is
+    # skipped. An empty married surname is reported only for a deceased woman born before
+    # 1900 (Adam's convention leaves it empty for modern women).
     for woman_id, family_ids_of_woman in index.spouse_families.items():
         woman = index.people.get(woman_id)
-        if woman is None or woman.gender != "F" or not woman.married_surname:
+        if woman is None or woman.gender != "F":
+            continue
+        if not woman.married_surname and not (
+            woman.living_status == 2 and woman.birth_year is not None and woman.birth_year < 1900
+        ):
             continue
         marriages: list[tuple[date, str, int]] = []
         undated = False

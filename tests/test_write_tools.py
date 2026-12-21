@@ -420,3 +420,20 @@ async def test_unknown_ref_is_rejected(write_tree):
         await call(
             "edit_tree", operations=[{"op": "link_child", "family_id": "$nope", "person_id": 1}]
         )
+
+
+@pytest.mark.anyio
+async def test_set_name_through_edit_tree_targets_the_given_language(write_tree):
+    # sample person 2: Czech row Anna Kafková (married Herdová), English row Anna Kafkova
+    result = await call(
+        "edit_tree",
+        operations=[{"op": "set_name", "person_id": 2, "language": 20, "former_name": "Nováková"}],
+    )
+    assert result["changes"] == ["person 2: name set 2: former_name='Nováková'"]
+    with pytest.raises(ToolError, match="language must be an integer"):
+        await call(
+            "edit_tree",
+            operations=[{"op": "set_name", "person_id": 2, "language": "pl", "aka": "x"}],
+        )
+    with pytest.raises(ToolError, match="give at least one of"):
+        await call("edit_tree", operations=[{"op": "set_name", "person_id": 2}])

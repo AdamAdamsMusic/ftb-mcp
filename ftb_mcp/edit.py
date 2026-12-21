@@ -851,6 +851,17 @@ class Session:
             if keep in ids:
                 couples.setdefault(ids, []).append(fam)
         report["duplicate_families"] = [fams for fams in couples.values() if len(fams) > 1]
+        # a child of two families whose parents are not (yet) the same couple: either the
+        # parents' duplicates still need merging or one of the two records is wrong
+        parents = [
+            r[0]
+            for r in self.db.execute(
+                "SELECT family_id FROM family_individual_connection WHERE individual_id=? "
+                "AND delete_flag=0 AND individual_role_type NOT IN (2,3) ORDER BY family_id",
+                (keep,),
+            )
+        ]
+        report["parent_families"] = parents if len(parents) > 1 else []
         self.touched.add(keep)
         self.touched.discard(drop)
         self.log.append(

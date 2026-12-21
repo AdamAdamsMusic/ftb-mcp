@@ -88,7 +88,7 @@ MyHeritage on the next Family Tree Builder sync.
 
 | Tool | Purpose |
 |---|---|
-| `get_person` | Full profile; `include` selects `facts`/`families`/`notes`/`citations`/`media` |
+| `get_person` | Full profile; `include` selects `facts`/`families`/`notes`/`citations`/`media`; each fact carries its citations, and `citations` covers the person and their events |
 | `get_person_facts` | Life events, filterable by GEDCOM tag |
 | `get_person_timeline` | Own events merged with marriages and children's births |
 
@@ -100,14 +100,14 @@ MyHeritage on the next Family Tree Builder sync.
 | `get_ancestors` | Pedigree with Ahnentafel numbering |
 | `get_descendants` | Descendant tree with per-generation counts |
 | `find_relationship_path` | Shortest kinship path plus a label such as `first cousin once removed` |
-| `get_family` | One family: spouses, status, marriage/divorce events, ordered children |
+| `get_family` | One family: spouses, status, marriage/divorce events (each with its citations), ordered children |
 
 **Evidence and analysis**
 
 | Tool | Purpose |
 |---|---|
 | `get_sources` | Archives, record collections, matched trees |
-| `get_citations` | Citations for a person or from a source |
+| `get_citations` | Citations for a person (on the person, their individual facts and spouse-family facts, tagged with `attached_to`) or from a source |
 | `get_media_metadata` | Title, description, date, place, image file name and size, and what each item is attached to (person, event, family, marriage) — no image data or paths |
 | `search_facts` | Events across the tree by description text (e.g. act number), place, GEDCOM tag, years, attached scan yes/no; diacritic-insensitive |
 | `get_fact` | One event: owner, description, notes, citations, attached media |

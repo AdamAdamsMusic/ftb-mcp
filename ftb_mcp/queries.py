@@ -552,6 +552,92 @@ def citations_for(
     return grouped
 
 
+FACT_CITATION_FIELDS = ("citation_id", "source_id", "source_title", "page", "confidence", "text")
+
+
+def fact_citations_for(
+    db: FtbDatabase, fact_ids: list[int], item_type: int, lang: int
+) -> dict[int, list[dict[str, Any]]]:
+    """Brief citations attached to facts, grouped by fact id ([] when uncited)."""
+    found = citations_for(db, fact_ids, item_type, lang)
+    return {
+        fact_id: [
+            {field: citation[field] for field in FACT_CITATION_FIELDS}
+            for citation in found.get(fact_id, [])
+        ]
+        for fact_id in fact_ids
+    }
+
+
+def individual_fact_tags(db: FtbDatabase, person_id: int) -> dict[int, str]:
+    """Map a person's live individual fact ids to their GEDCOM tags."""
+    rows = db.query(
+        "SELECT individual_fact_id, token FROM individual_fact_main_data "
+        "WHERE individual_id = :pid AND delete_flag = 0 ORDER BY individual_fact_id",
+        {"pid": person_id},
+    )
+    return {row["individual_fact_id"]: row["token"] for row in rows}
+
+
+def family_fact_tags(db: FtbDatabase, family_ids: list[int]) -> dict[int, tuple[int, str]]:
+    """Map live family fact ids to (family_id, GEDCOM tag) for the given live families."""
+    if not family_ids:
+        return {}
+    names = ", ".join(f":id{i}" for i in range(len(family_ids)))
+    params = {f"id{i}": fid for i, fid in enumerate(family_ids)}
+    sql = f"""
+        SELECT ff.family_fact_id, ff.family_id, ff.token
+        FROM family_fact_main_data ff
+        JOIN family_main_data f ON f.family_id = ff.family_id AND f.delete_flag = 0
+        WHERE ff.delete_flag = 0 AND ff.family_id IN ({names})
+        ORDER BY ff.family_id, ff.family_fact_id
+    """
+    return {
+        row["family_fact_id"]: (row["family_id"], row["token"]) for row in db.query(sql, params)
+    }
+
+
+def person_citations(
+    db: FtbDatabase, person_id: int, lang: int, limit: int = 200
+) -> list[dict[str, Any]]:
+    """Citations on a person, their individual facts and their spouses' family facts."""
+    results: list[dict[str, Any]] = []
+
+    for citation in citations_for(db, [person_id], ITEM_TYPE_INDIVIDUAL, lang, limit).get(
+        person_id, []
+    ):
+        results.append({**citation, "attached_to": "person"})
+
+    fact_tags = individual_fact_tags(db, person_id)
+    fact_found = citations_for(db, list(fact_tags), ITEM_TYPE_INDIVIDUAL_FACT, lang, limit)
+    for fact_id, tag in fact_tags.items():
+        for citation in fact_found.get(fact_id, []):
+            results.append(
+                {
+                    **citation,
+                    "attached_to": "individual_fact",
+                    "fact_id": fact_id,
+                    "fact_tag": tag,
+                }
+            )
+
+    spouse_families = families_of(db, person_id)["as_spouse"]
+    family_facts = family_fact_tags(db, spouse_families)
+    family_found = citations_for(db, list(family_facts), ITEM_TYPE_FAMILY_FACT, lang, limit)
+    for fact_id, (family_id, tag) in family_facts.items():
+        for citation in family_found.get(fact_id, []):
+            results.append(
+                {
+                    **citation,
+                    "attached_to": "family_fact",
+                    "fact_id": fact_id,
+                    "fact_tag": tag,
+                    "family_id": family_id,
+                }
+            )
+    return results[:limit]
+
+
 def search_sources(
     db: FtbDatabase, lang: int, source_id: int | None, query: str | None, limit: int
 ) -> list[dict[str, Any]]:

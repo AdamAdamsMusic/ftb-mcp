@@ -27,6 +27,7 @@ from .db import FtbDatabase, FtbDatabaseError
 from .gedcom_import import open_gedcom
 from .graph import TreeIndex
 from .schema import (
+    ITEM_TYPE_FAMILY_FACT,
     ITEM_TYPE_INDIVIDUAL,
     ITEM_TYPE_INDIVIDUAL_FACT,
 )
@@ -146,6 +147,16 @@ def _person_or_error(index: TreeIndex, person_id: int):
         return index.require(person_id)
     except KeyError as exc:
         raise ToolError(str(exc)) from exc
+
+
+def _with_fact_citations(
+    db: FtbDatabase, facts: list[dict[str, Any]], item_type: int, lang: int
+) -> list[dict[str, Any]]:
+    """Give every fact a ``citations`` list; uncited facts get []."""
+    cited = queries.fact_citations_for(db, [fact["fact_id"] for fact in facts], item_type, lang)
+    for fact in facts:
+        fact["citations"] = cited.get(fact["fact_id"], [])
+    return facts
 
 
 # ------------------------------------------------------------------ discovery tools
@@ -275,7 +286,8 @@ def search_notes(
 @mcp.tool(
     description=(
         "Full profile for one person: all recorded name variants, gender, living "
-        "status, life events, immediate family, research notes, source citations and "
+        "status, life events (each event lists its own source citations), immediate "
+        "family, research notes, source citations on the person and their events, and "
         "textual media metadata. Use the `include` parameter to request only the "
         "sections you need."
     )
@@ -292,7 +304,12 @@ def get_person(
     profile: dict[str, Any] = person.summary()
 
     if "facts" in sections:
-        profile["facts"] = queries.person_facts(db, [person_id], lang).get(person_id, [])
+        profile["facts"] = _with_fact_citations(
+            db,
+            queries.person_facts(db, [person_id], lang).get(person_id, []),
+            ITEM_TYPE_INDIVIDUAL_FACT,
+            lang,
+        )
 
     if "families" in sections:
         families = queries.families_of(db, person_id)
@@ -309,7 +326,9 @@ def get_person(
                 if m["person_id"] in index.people
             ]
             if include_facts:
-                record["facts"] = facts.get(family_id, [])
+                record["facts"] = _with_fact_citations(
+                    db, facts.get(family_id, []), ITEM_TYPE_FAMILY_FACT, lang
+                )
             return record
 
         profile["families_as_spouse"] = [describe(fid, True) for fid in families["as_spouse"]]
@@ -334,9 +353,7 @@ def get_person(
             profile["event_notes"] = flattened
 
     if "citations" in sections:
-        profile["citations"] = queries.citations_for(
-            db, [person_id], ITEM_TYPE_INDIVIDUAL, lang
-        ).get(person_id, [])
+        profile["citations"] = queries.person_citations(db, person_id, lang)
 
     if "media" in sections:
         profile["media"] = queries.media_for(db, lang, person_id=person_id, limit=50)
@@ -497,8 +514,9 @@ def find_relationship_path(
 
 @mcp.tool(
     description=(
-        "One family unit: its spouses, marital status, marriage and divorce events, and "
-        "its children in the order recorded by the tree's author."
+        "One family unit: its spouses, marital status, marriage and divorce events "
+        "(each event lists its own source citations), and its children in the order "
+        "recorded by the tree's author."
     )
 )
 def get_family(family_id: int, language: str | None = None) -> dict[str, Any]:
@@ -520,7 +538,12 @@ def get_family(family_id: int, language: str | None = None) -> dict[str, Any]:
         **record,
         "spouses": [m for m in detailed if m["role_code"] in (2, 3)],
         "children": [m for m in detailed if m["role_code"] not in (2, 3)],
-        "facts": queries.family_facts(db, [family_id], lang).get(family_id, []),
+        "facts": _with_fact_citations(
+            db,
+            queries.family_facts(db, [family_id], lang).get(family_id, []),
+            ITEM_TYPE_FAMILY_FACT,
+            lang,
+        ),
     }
 
 
@@ -547,9 +570,12 @@ def get_sources(
 
 @mcp.tool(
     description=(
-        "Source citations, optionally for one person or from one source. Each citation "
-        "carries the transcribed record text, a confidence level, and either a page "
-        "reference or a record URL."
+        "Source citations, optionally for one person or from one source. With person_id, "
+        "results cover the person, their individual facts and family facts of families "
+        "where they are a spouse; each result carries attached_to (person, "
+        "individual_fact or family_fact), with fact_id and fact_tag for facts and "
+        "family_id for family facts. Each citation carries the transcribed record text, "
+        "a confidence level, and either a page reference or a record URL."
     )
 )
 def get_citations(
@@ -565,8 +591,7 @@ def get_citations(
     if person_id is not None:
         index = state.index(lang)
         _person_or_error(index, person_id)
-        found = queries.citations_for(db, [person_id], ITEM_TYPE_INDIVIDUAL, lang, limit)
-        results = found.get(person_id, [])
+        results = queries.person_citations(db, person_id, lang, limit)
         if source_id is not None:
             results = [c for c in results if c["source_id"] == source_id]
         return {"person_id": person_id, "returned": len(results), "results": results}

@@ -429,7 +429,7 @@ async def test_set_name_through_edit_tree_targets_the_given_language(write_tree)
         "edit_tree",
         operations=[{"op": "set_name", "person_id": 2, "language": 20, "former_name": "Nováková"}],
     )
-    assert result["changes"] == ["person 2: name set 2: former_name='Nováková'"]
+    assert result["changes"] == ["person 2: name set 2 (language 20): former_name='Nováková'"]
     with pytest.raises(ToolError, match="language must be an integer"):
         await call(
             "edit_tree",

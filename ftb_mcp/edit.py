@@ -38,6 +38,22 @@ from . import decode
 
 POLISH = 16
 UNDATED = 999999999
+LOCAL_ID_LIMIT = 500000
+# gene_entities_identifier_main_data.gene_entity_type_id -> table and id column (each counter
+# equals the highest local id + 1 in a tree FTB wrote)
+ID_COUNTERS = {
+    1: ("individual_main_data", "individual_id"),
+    2: ("family_main_data", "family_id"),
+    3: ("individual_fact_main_data", "individual_fact_id"),
+    4: ("family_fact_main_data", "family_fact_id"),
+    5: ("media_item_main_data", "media_item_id"),
+    7: ("citation_main_data", "citation_id"),
+    8: ("source_main_data", "source_id"),
+    9: ("note_main_data", "note_id"),
+    15: ("album_main_data", "album_id"),
+    19: ("task_main_data", "task_id"),
+    20: ("token_on_item", "token_on_item_id"),
+}
 MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
 QUALIFIERS = {"": 0, "BEF": 1, "AFT": 2, "ABT": 3}
 _DATE_RE = re.compile(
@@ -243,6 +259,153 @@ class Session:
             )
         ]
 
+    def _next_id(self, entity_type: int) -> int:
+        """Allocate an id the way FTB does: from gene_entities_identifier_main_data.
+
+        FTB keeps one counter per entity type for ids it creates locally (below 500000; ids
+        from 500000 come from MyHeritage). Never below the highest local id in use, and the
+        counter is advanced so FTB's next allocation cannot collide with ours.
+        """
+        table, key = ID_COUNTERS[entity_type]
+        used = self.db.execute(
+            f"SELECT max({key}) FROM {table} WHERE {key} < ?", (LOCAL_ID_LIMIT,)
+        ).fetchone()[0]
+        new_id = (used or 0) + 1
+        if self._has_table("gene_entities_identifier_main_data"):
+            row = self.db.execute(
+                "SELECT next_identifier_value FROM gene_entities_identifier_main_data "
+                "WHERE gene_entity_type_id=?",
+                (entity_type,),
+            ).fetchone()
+            if row is not None:
+                new_id = max(new_id, row[0])
+                self.db.execute(
+                    "UPDATE gene_entities_identifier_main_data SET next_identifier_value=? "
+                    "WHERE gene_entity_type_id=?",
+                    (new_id + 1, entity_type),
+                )
+        return new_id
+
+    def _sync_counters(self) -> None:
+        """Raise every FTB id counter that lags behind the local ids already in use."""
+        if not self._has_table("gene_entities_identifier_main_data"):
+            return
+        for entity_type, (table, key) in ID_COUNTERS.items():
+            if not self._has_table(table):
+                continue
+            used = self.db.execute(
+                f"SELECT max({key}) FROM {table} WHERE {key} < ?", (LOCAL_ID_LIMIT,)
+            ).fetchone()[0]
+            if used is not None:
+                self.db.execute(
+                    "UPDATE gene_entities_identifier_main_data SET next_identifier_value=? "
+                    "WHERE gene_entity_type_id=? AND next_identifier_value <= ?",
+                    (used + 1, entity_type, used),
+                )
+
+    def add_person(
+        self,
+        first_name: str,
+        last_name: str,
+        gender: str,
+        *,
+        married_surname: str = "",
+        aka: str = "",
+        deceased: bool = True,
+    ) -> int:
+        """Create a person with one Polish name set; returns the new person id."""
+        if gender not in ("M", "F", "U"):
+            raise EditError("gender must be M, F or U")
+        person = self._next_id(1)
+        now_ms = int(time.time() * 1000)
+        self.db.execute(
+            "INSERT INTO individual_main_data (individual_id, privacy_level, gender, last_update, "
+            "create_timestamp, guid, is_alive, research_completed, dna_test_results, "
+            "delete_flag, token_on_item_id) VALUES (?,0,?,?,?,?,?,0,'',0,NULL)",
+            (person, gender, now_ms // 1000, now_ms, uuid.uuid4().hex, 2 if deceased else 3),
+        )
+        data_set = self.db.execute(
+            "INSERT INTO individual_data_set (delete_flag, individual_id, token_on_item_id) "
+            "VALUES (0,?,NULL)",
+            (person,),
+        ).lastrowid
+        self.db.execute(
+            "INSERT INTO individual_lang_data (individual_data_set_id, data_language, first_name, "
+            "last_name, married_surname, aka) VALUES (?,?,?,?,?,?)",
+            (data_set, POLISH, first_name, last_name, married_surname, aka),
+        )
+        self.touched.add(person)
+        self.log.append(f"added person {person}: {first_name} {last_name}")
+        return person
+
+    def _link(self, family: int, person: int, role: int) -> None:
+        self.db.execute(
+            "INSERT INTO family_individual_connection (delete_flag, create_timestamp, family_id, "
+            "individual_id, individual_role_type, child_order_in_family) VALUES (0,?,?,?,?,-1)",
+            (int(time.time() * 1000), family, person, role),
+        )
+        self.touched.add(person)
+
+    def add_family(self, husband: int | None, wife: int | None, status: int = 3) -> int:
+        """Create a family (status 3 = married, FTB's usual value); returns the family id."""
+        for person in (husband, wife):
+            if person is not None:
+                self._one("SELECT 1 FROM individual_main_data WHERE individual_id=?", (person,))
+        if husband is None and wife is None:
+            raise EditError("a family needs at least one spouse")
+        family = self._next_id(2)
+        self.db.execute(
+            "INSERT INTO family_main_data (family_id, status, guid, delete_flag, create_timestamp, "
+            "token_on_item_id) VALUES (?,?,?,0,?,NULL)",
+            (family, status, uuid.uuid4().hex, int(time.time() * 1000)),
+        )
+        if husband is not None:
+            self._link(family, husband, 2)
+        if wife is not None:
+            self._link(family, wife, 3)
+        self.log.append(f"added family {family}: husband {husband}, wife {wife}")
+        return family
+
+    def link_child(self, family: int, person: int) -> None:
+        """Add ``person`` as a natural child of ``family``."""
+        self._one("SELECT 1 FROM family_main_data WHERE family_id=?", (family,))
+        self._one("SELECT 1 FROM individual_main_data WHERE individual_id=?", (person,))
+        if self.db.execute(
+            "SELECT 1 FROM family_individual_connection WHERE family_id=? AND individual_id=? "
+            "AND delete_flag=0",
+            (family, person),
+        ).fetchone():
+            raise EditError(f"person {person} is already linked to family {family}")
+        self._link(family, person, 5)
+        self.touched.update(person for person, _role in self._spouses(family))
+        self.log.append(f"family {family}: child {person} linked")
+
+    def add_family_fact(
+        self,
+        family: int,
+        token: str,
+        date: str | None = None,
+        place: str | None = None,
+        description: str | None = None,
+    ) -> int:
+        self._one("SELECT 1 FROM family_main_data WHERE family_id=?", (family,))
+        fact_id = self._next_id(4)
+        self.db.execute(
+            "INSERT INTO family_fact_main_data (family_fact_id, family_id, token, fact_type, "
+            "spouse_age, sorted_date, lower_bound_search_date, upper_bound_search_date, date, "
+            "is_current, privacy_level, guid, place_id, delete_flag, token_on_item_id) "
+            "VALUES (?,?,?,'','',?,?,?,'',1,0,?,NULL,0,NULL)",
+            (fact_id, family, token, UNDATED, UNDATED, UNDATED, uuid.uuid4().hex),
+        )
+        if date:
+            self.set_date("family", fact_id, date)
+        if place:
+            self.set_place("family", fact_id, place)
+        if description:
+            self.set_description("family", fact_id, description)
+        self.log.append(f"family {family}: added {token} fact {fact_id}")
+        return fact_id
+
     # -- operations
     def set_date(self, kind: str, fact_id: int, date: str | None) -> None:
         table, key = self._fact_table(kind)
@@ -325,12 +488,7 @@ class Session:
         description: str | None = None,
     ) -> int:
         self._one("SELECT 1 FROM individual_main_data WHERE individual_id=?", (person_id,))
-        fact_id = (
-            self.db.execute(
-                "SELECT max(individual_fact_id) FROM individual_fact_main_data"
-            ).fetchone()[0]
-            + 1
-        )
+        fact_id = self._next_id(3)
         self.db.execute(
             "INSERT INTO individual_fact_main_data (individual_fact_id, individual_id, token, "
             "fact_type, age, sorted_date, lower_bound_search_date, upper_bound_search_date, date, "
@@ -406,9 +564,7 @@ class Session:
         token = self._one(f"SELECT token_on_item_id FROM {table} WHERE {key}=?", (fact_id,))[0]
         item_type = 3 if kind == "individual" else 4
         if token is None:
-            token = (
-                self.db.execute("SELECT max(token_on_item_id) FROM token_on_item").fetchone()[0] + 1
-            )
+            token = self._next_id(20)
             self.db.execute(
                 "INSERT INTO token_on_item (token_on_item_id, entity_id, item_type) VALUES (?,?,?)",
                 (token, fact_id, item_type),
@@ -421,12 +577,7 @@ class Session:
             image = source.convert("RGB")
         if not data.startswith(b"\xff\xd8"):
             raise EditError(f"{image_path} is not a JPEG")
-        media_id = (
-            self.db.execute(
-                "SELECT max(media_item_id) FROM media_item_main_data WHERE media_item_id < 500000"
-            ).fetchone()[0]
-            + 1
-        )
+        media_id = self._next_id(5)
         place_id = self.db.execute("INSERT INTO places_main_data DEFAULT VALUES").lastrowid
         self.db.execute(
             "INSERT INTO media_item_main_data (media_item_id, place_id, guid, date, sorted_date, "
@@ -511,9 +662,7 @@ class Session:
         """The token stored in an entity's main row, created when missing."""
         token = self._one(f"SELECT token_on_item_id FROM {main_table} WHERE {key}=?", (entity,))[0]
         if token is None:
-            token = (
-                self.db.execute("SELECT max(token_on_item_id) FROM token_on_item").fetchone()[0] + 1
-            )
+            token = self._next_id(20)
             self.db.execute(
                 "INSERT INTO token_on_item (token_on_item_id, entity_id, item_type) VALUES (?,?,?)",
                 (token, entity, item_type),
@@ -948,15 +1097,19 @@ class Session:
         )
         return report
 
-    def _spouses(self, family: int) -> set[int]:
-        return {
-            r[0]
+    def _spouses(self, family: int) -> set[tuple[int, int]]:
+        """Active (person, role) spouse links; a couple is exactly one husband and one wife."""
+        rows = [
+            (r[0], r[1])
             for r in self.db.execute(
-                "SELECT individual_id FROM family_individual_connection WHERE family_id=? "
-                "AND delete_flag=0 AND individual_role_type IN (2,3)",
+                "SELECT individual_id, individual_role_type FROM family_individual_connection "
+                "WHERE family_id=? AND delete_flag=0 AND individual_role_type IN (2,3)",
                 (family,),
             )
-        }
+        ]
+        if sorted(role for _person, role in rows) != [2, 3]:
+            return set()
+        return set(rows)
 
     def merge_families(self, keep: int, drop: int) -> dict:
         """Merge family ``drop`` into ``keep`` when both record the same couple; delete ``drop``.
@@ -975,6 +1128,7 @@ class Session:
                 f"families {keep} and {drop} do not record the same couple "
                 f"({sorted(couple)} vs {sorted(self._spouses(drop))}); merge the people first"
             )
+        couple = {person for person, _role in couple}
         report: dict = {
             "keep": keep,
             "drop": drop,
@@ -1072,6 +1226,7 @@ class Session:
                 "UPDATE individual_main_data SET last_update=? WHERE individual_id=?",
                 [(now, pid) for pid in self.touched],
             )
+        self._sync_counters()
         self.db.execute(
             "UPDATE project_parameters SET value=? WHERE category='project_general_settings' "
             "AND name='project_change_timestamp'",

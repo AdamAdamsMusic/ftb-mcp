@@ -300,3 +300,76 @@ def test_date_coverage(keep: str, drop: str, expected: str | None) -> None:
         return edit.encode_date(text)[0] if text else b""
 
     assert edit._date_coverage(enc(keep), enc(drop)) == expected
+
+
+def _add_counters(project: Path, values: dict[int, int]) -> None:
+    con = sqlite3.connect(project)
+    con.execute(
+        "CREATE TABLE gene_entities_identifier_main_data (gene_entity_type_id INTEGER PRIMARY "
+        "KEY NOT NULL, next_identifier_value INT NOT NULL DEFAULT 0, "
+        "next_temp_identifier_value INT NOT NULL DEFAULT -1000)"
+    )
+    con.executemany(
+        "INSERT INTO gene_entities_identifier_main_data (gene_entity_type_id, "
+        "next_identifier_value) VALUES (?,?)",
+        values.items(),
+    )
+    con.commit()
+    con.close()
+
+
+def test_new_ids_come_from_ftb_counters_and_lagging_counters_are_raised(project: Path) -> None:
+    # person counter ahead of the table (FTB reserved ids), token counter behind it
+    _add_counters(project, {1: 2000, 20: 1})
+    s = _session(project)
+    person = s.add_person("Justyna", "Małyszka", "F", married_surname="Kobyłka", aka="Krystyna")
+    family = s.add_family(KEEP, person)
+    s.link_child(family, 99)
+    marriage = s.add_family_fact(family, "MARR", "1835", "Serniki", "akt 21-1835-Serniki")
+    s.commit(check_running=False)
+
+    assert person == 2000
+    con = sqlite3.connect(project)
+    counters = dict(
+        con.execute(
+            "SELECT gene_entity_type_id, next_identifier_value "
+            "FROM gene_entities_identifier_main_data"
+        )
+    )
+    assert counters[1] == 2001
+    max_token = con.execute("SELECT max(token_on_item_id) FROM token_on_item").fetchone()[0]
+    assert counters[20] == max_token + 1
+    roles = sorted(
+        con.execute(
+            "SELECT individual_id, individual_role_type FROM "
+            "family_individual_connection WHERE family_id=?",
+            (family,),
+        )
+    )
+    assert roles == sorted([(KEEP, 2), (person, 3), (99, 5)])
+    assert con.execute(
+        "SELECT married_surname, aka FROM individual_lang_data l JOIN "
+        "individual_data_set d USING(individual_data_set_id) WHERE "
+        "d.individual_id=?",
+        (person,),
+    ).fetchone() == ("Kobyłka", "Krystyna")
+    assert con.execute(
+        "SELECT token, sorted_date FROM family_fact_main_data WHERE family_fact_id=?", (marriage,)
+    ).fetchone() == ("MARR", 18350000)
+    assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_merge_families_rejects_same_people_in_swapped_roles(project: Path) -> None:
+    con = sqlite3.connect(project)
+    con.execute(
+        "UPDATE family_individual_connection SET individual_role_type=2 "
+        "WHERE family_id=? AND individual_id=?",
+        (DUP_FAMILY, WIFE),
+    )
+    con.commit()
+    con.close()
+    s = _session(project)
+    s.merge_persons(KEEP, DROP)
+    with pytest.raises(edit.EditError):
+        s.merge_families(3, DUP_FAMILY)
+    s.rollback()

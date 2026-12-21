@@ -804,6 +804,10 @@ _OPERATION_FIELDS: dict[str, tuple[str, ...]] = {
     "set_place": ("kind", "fact_id", "place"),
     "set_description": ("kind", "fact_id", "text", "mode"),
     "add_fact": ("person_id", "tag"),
+    "add_family_fact": ("family_id", "tag"),
+    "add_person": ("first_name", "last_name", "gender"),
+    "add_family": ("husband_id", "wife_id"),
+    "link_child": ("family_id", "person_id"),
     "replace_spouse": ("family_id", "old_person_id", "new_person_id"),
     "unlink_child": ("family_id", "person_id"),
     "attach_image": ("kind", "fact_id", "path", "title"),
@@ -832,8 +836,21 @@ def _validate_operations(operations: list[dict[str, Any]]) -> list[dict[str, Any
     return operations
 
 
-def _apply_operation(session: edit.Session, op: dict[str, Any]) -> None:
+def _resolve_refs(op: dict[str, Any], refs: dict[str, int]) -> dict[str, Any]:
+    """Replace '$name' values with the ids of records created earlier in the same call."""
+    resolved = {}
+    for key, value in op.items():
+        if isinstance(value, str) and value.startswith("$") and key not in ("ref", "op"):
+            if value[1:] not in refs:
+                raise ToolError(f"{op['op']}: unknown reference {value!r}")
+            value = refs[value[1:]]
+        resolved[key] = value
+    return resolved
+
+
+def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, int]) -> None:
     name = op["op"]
+    created: int | None = None
     if name == "set_date":
         session.set_date(op["kind"], op["fact_id"], op["date"])
     elif name == "set_place":
@@ -854,19 +871,38 @@ def _apply_operation(session: edit.Session, op: dict[str, Any]) -> None:
         current = row[0] if row and row[0] else ""
         session.set_description(kind, fact_id, f"{current}|{text}" if current else text)
     elif name == "add_fact":
-        session.add_individual_fact(
+        created = session.add_individual_fact(
             op["person_id"],
             op["tag"],
             op.get("date"),
             op.get("place"),
             op.get("description"),
         )
+    elif name == "add_family_fact":
+        created = session.add_family_fact(
+            op["family_id"], op["tag"], op.get("date"), op.get("place"), op.get("description")
+        )
+    elif name == "add_person":
+        created = session.add_person(
+            op["first_name"],
+            op["last_name"],
+            op["gender"],
+            married_surname=op.get("married_surname", ""),
+            aka=op.get("aka", ""),
+            deceased=op.get("deceased", True),
+        )
+    elif name == "add_family":
+        created = session.add_family(op["husband_id"], op["wife_id"], op.get("status", 3))
+    elif name == "link_child":
+        session.link_child(op["family_id"], op["person_id"])
     elif name == "replace_spouse":
         session.replace_spouse(op["family_id"], op["old_person_id"], op["new_person_id"])
     elif name == "unlink_child":
         session.unlink_child(op["family_id"], op["person_id"])
     elif name == "attach_image":
-        session.attach_image(op["kind"], op["fact_id"], Path(op["path"]), op["title"])
+        created = session.attach_image(op["kind"], op["fact_id"], Path(op["path"]), op["title"])
+    if created is not None and op.get("ref"):
+        refs[str(op["ref"])] = created
 
 
 @mcp.tool(
@@ -876,12 +912,19 @@ def _apply_operation(session: edit.Session, op: dict[str, Any]) -> None:
         "{op:'set_place', kind, fact_id, place}, "
         "{op:'set_description', kind, fact_id, text, mode:'replace'|'append'} "
         "(append joins with '|' to the current Polish description), "
-        "{op:'add_fact', person_id, tag, date?, place?, description?}, "
+        "{op:'add_fact', person_id, tag, date?, place?, description?, ref?}, "
+        "{op:'add_family_fact', family_id, tag, date?, place?, description?, ref?}, "
+        "{op:'add_person', first_name, last_name, gender:'M'|'F'|'U', married_surname?, aka?, "
+        "deceased? (default true), ref?}, "
+        "{op:'add_family', husband_id|null, wife_id|null, status? (3 married), ref?}, "
+        "{op:'link_child', family_id, person_id}, "
         "{op:'replace_spouse', family_id, old_person_id, new_person_id}, "
         "{op:'unlink_child', family_id, person_id} (detach a wrong parent family; the "
         "person stays), or "
         "{op:'attach_image', kind, fact_id, path, title}; kind is 'individual' or "
-        "'family'. Preview first (apply=false, the default): nothing is written and the "
+        "'family'. An operation that creates a record can carry ref:'name'; later "
+        "operations use '$name' in place of the new id (returned under created). "
+        "Preview first (apply=false, the default): nothing is written and the "
         "returned changes list is exactly what would happen. Call again with apply=true "
         "only after the user confirms. MyHeritage Family Tree Builder must be closed to "
         "apply. Every apply makes an automatic backup in the project's Backup folder and "
@@ -896,14 +939,16 @@ def edit_tree(operations: list[dict[str, Any]], apply: bool = False) -> dict[str
     done = False
     try:
         try:
+            refs: dict[str, int] = {}
             for op in validated:
-                _apply_operation(session, op)
+                _apply_operation(session, _resolve_refs(op, refs), refs)
             changes = list(session.log)
             if not apply:
                 running = edit.ftb_running()
                 result = {
                     "mode": "preview",
                     "changes": changes,
+                    "created": refs,
                     "ftb_running": running,
                     "note": "nothing written",
                 }
@@ -918,7 +963,7 @@ def edit_tree(operations: list[dict[str, Any]], apply: bool = False) -> dict[str
         if not done:
             _rollback_quietly(session)
     _refresh_read_copy(project)
-    return {"mode": "applied", "changes": changes, "backup": str(backup)}
+    return {"mode": "applied", "changes": changes, "created": refs, "backup": str(backup)}
 
 
 def _validate_merge_pairs(label: str, pairs: list[list[int]] | None) -> list[tuple[int, int]]:

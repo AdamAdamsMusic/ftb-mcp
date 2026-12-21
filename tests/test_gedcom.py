@@ -666,10 +666,22 @@ async def test_every_tool_works_against_a_gedcom_file(gedcom_server):
         ("get_fact", {"fact_id": fact_id}),
         ("list_recent_changes", {"since": "2000-01-01", "limit": 3}),
     ]
-    assert len(calls) == len(await server.mcp.list_tools())
+    write_calls = [
+        ("edit_tree", {"operations": []}),
+        ("merge_persons", {"keep_id": person_id, "drop_id": person_id}),
+    ]
+    assert len(calls) + len(write_calls) == len(await server.mcp.list_tools())
 
     for name, arguments in calls:
         json.dumps(await call(name, **arguments))
+    saved_project = server.state.project
+    server.state.project = None
+    try:
+        for name, arguments in write_calls:
+            with pytest.raises(ToolError, match="writes disabled"):
+                await call(name, **arguments)
+    finally:
+        server.state.project = saved_project
 
 
 @pytest.mark.anyio

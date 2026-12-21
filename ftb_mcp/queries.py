@@ -82,6 +82,62 @@ LIVE_FAMILY_JOIN = (
     "JOIN family_main_data owner ON owner.family_id = f.family_id AND owner.delete_flag = 0"
 )
 
+# Token ownership. Citations, notes and media hang off a token_on_item row, and a
+# token's own entity_id can be a stale temporary negative id while the entity's main row
+# points at the token through token_on_item_id. The owning entity is therefore the main
+# row that references the token, falling back to token_on_item.entity_id only for tokens
+# no main row references (GEDCOM imports keep no token_on_item_id columns at all).
+ITEM_TYPE_INDIVIDUAL_DATA_SET = 5
+TOKEN_OWNER_TABLES = (
+    (ITEM_TYPE_INDIVIDUAL, "individual_main_data", "individual_id"),
+    (ITEM_TYPE_FAMILY, "family_main_data", "family_id"),
+    (ITEM_TYPE_INDIVIDUAL_FACT, "individual_fact_main_data", "individual_fact_id"),
+    (ITEM_TYPE_FAMILY_FACT, "family_fact_main_data", "family_fact_id"),
+    (
+        ITEM_TYPE_INDIVIDUAL_DATA_SET,
+        "individual_data_set",
+        "individual_data_set_id",
+    ),
+)
+
+
+def token_owner_cte(db: FtbDatabase) -> str:
+    """SQL CTEs mapping every token_on_item_id to its item_type and owning entity id.
+
+    Emits ``token_owner_main`` (main-row mappings for tables that have a
+    token_on_item_id column) and ``token_owner`` (those mappings plus the
+    token_on_item.entity_id fallback for tokens no main row of that type references).
+    Query text is rebuilt per call from the file's schema so GEDCOM-backed databases,
+    whose main tables lack token_on_item_id, fall back to entity_id.
+    """
+    mappings = [
+        f"SELECT token_on_item_id, {item_type} AS item_type, {id_column} AS owner_id "
+        f"FROM {table} WHERE token_on_item_id IS NOT NULL"
+        for item_type, table, id_column in TOKEN_OWNER_TABLES
+        if db.has_column(table, "token_on_item_id")
+    ]
+    main_sql = (
+        " UNION ALL ".join(mappings)
+        if mappings
+        else "SELECT NULL AS token_on_item_id, NULL AS item_type, NULL AS owner_id WHERE 0"
+    )
+    return (
+        "token_owner_main(token_on_item_id, item_type, owner_id) AS (\n"
+        f"    {main_sql}\n"
+        "),\n"
+        "token_owner(token_on_item_id, item_type, owner_id) AS (\n"
+        "    SELECT token_on_item_id, item_type, owner_id FROM token_owner_main\n"
+        "    UNION ALL\n"
+        "    SELECT t.token_on_item_id, t.item_type, t.entity_id\n"
+        "    FROM token_on_item t\n"
+        "    WHERE NOT EXISTS (\n"
+        "        SELECT 1 FROM token_owner_main m\n"
+        "        WHERE m.token_on_item_id = t.token_on_item_id AND m.item_type = t.item_type\n"
+        "    )\n"
+        ")"
+    )
+
+
 # Earliest birth-ish and death-ish dates per individual, ignoring unknown sentinels.
 VITALS_CTE = f"""
 vitals AS (
@@ -384,11 +440,11 @@ def family_records(db: FtbDatabase, family_ids: list[int]) -> dict[int, dict[str
 
 
 def _token_filter(item_type: int, entity_ids: list[int]) -> tuple[str, dict[str, Any]]:
-    """Build a join condition selecting token_on_item rows for given entities."""
+    """Build a join condition selecting resolved token owners for given entities."""
     names = ", ".join(f":e{i}" for i in range(len(entity_ids)))
     params: dict[str, Any] = {"itype": item_type}
     params.update({f"e{i}": eid for i, eid in enumerate(entity_ids)})
-    return f"t.item_type = :itype AND t.entity_id IN ({names})", params
+    return f"o.item_type = :itype AND o.owner_id IN ({names})", params
 
 
 def notes_for(
@@ -401,22 +457,23 @@ def notes_for(
     params["lang"] = lang
 
     sql = f"""
-    WITH lang AS (
+    WITH {token_owner_cte(db)},
+    lang AS (
         SELECT note_id, note_text, data_language,
                ROW_NUMBER() OVER (
                    PARTITION BY note_id ORDER BY {LANG_RANK.format(col="data_language")}
                ) AS rn
         FROM note_lang_data
     )
-    SELECT t.entity_id, n.note_id, n.special_note_key,
+    SELECT o.owner_id AS entity_id, n.note_id, n.special_note_key,
            l.note_text, l.data_language AS text_language
     FROM note_main_data n
     JOIN note_to_item_connection c
       ON c.note_id = n.note_id AND c.delete_flag = 0
-    JOIN token_on_item t ON t.token_on_item_id = c.external_token_on_item_id
+    JOIN token_owner o ON o.token_on_item_id = c.external_token_on_item_id
     LEFT JOIN lang l ON l.note_id = n.note_id AND l.rn = 1
     WHERE n.delete_flag = 0 AND {condition}
-    ORDER BY t.entity_id, n.note_id
+    ORDER BY o.owner_id, n.note_id
     """
 
     grouped: dict[int, list[dict[str, Any]]] = {eid: [] for eid in entity_ids}
@@ -445,7 +502,8 @@ def citations_for(
     params.update({"lang": lang, "limit": limit})
 
     sql = f"""
-    WITH cl AS (
+    WITH {token_owner_cte(db)},
+    cl AS (
         SELECT citation_id, description, data_language,
                ROW_NUMBER() OVER (
                    PARTITION BY citation_id ORDER BY {LANG_RANK.format(col="data_language")}
@@ -459,16 +517,16 @@ def citations_for(
                ) AS rn
         FROM source_lang_data
     )
-    SELECT t.entity_id, c.citation_id, c.source_id, c.page, c.confidence,
+    SELECT o.owner_id AS entity_id, c.citation_id, c.source_id, c.page, c.confidence,
            c.event_type, c.event_role, cl.description,
            sl.title AS source_title, sl.author AS source_author,
            sl.publisher AS source_publisher, sl.type AS source_type
     FROM citation_main_data c
-    JOIN token_on_item t ON t.token_on_item_id = c.external_token_on_item_id
+    JOIN token_owner o ON o.token_on_item_id = c.external_token_on_item_id
     LEFT JOIN cl ON cl.citation_id = c.citation_id AND cl.rn = 1
     LEFT JOIN sl ON sl.source_id = c.source_id AND sl.rn = 1
     WHERE c.delete_flag = 0 AND {condition}
-    ORDER BY t.entity_id, c.citation_id
+    ORDER BY o.owner_id, c.citation_id
     LIMIT :limit
     """
 
@@ -555,7 +613,8 @@ def search_notes(
     are resolved. Results always return cleaned text.
     """
     sql = f"""
-    WITH lang AS (
+    WITH {token_owner_cte(db)},
+    lang AS (
         SELECT note_id, note_text, data_language,
                ROW_NUMBER() OVER (
                    PARTITION BY note_id ORDER BY {LANG_RANK.format(col="data_language")}
@@ -563,12 +622,12 @@ def search_notes(
         FROM note_lang_data
     )
     SELECT n.note_id, l.note_text, l.data_language AS text_language,
-           t.entity_id, t.item_type
+           o.owner_id AS entity_id, o.item_type
     FROM note_main_data n
     JOIN lang l ON l.note_id = n.note_id AND l.rn = 1
     LEFT JOIN note_to_item_connection c
            ON c.note_id = n.note_id AND c.delete_flag = 0
-    LEFT JOIN token_on_item t ON t.token_on_item_id = c.external_token_on_item_id
+    LEFT JOIN token_owner o ON o.token_on_item_id = c.external_token_on_item_id
     WHERE n.delete_flag = 0 AND l.note_text LIKE :q
     ORDER BY n.note_id
     LIMIT :limit OFFSET :offset
@@ -761,6 +820,7 @@ def media_for(
         """
     sql = f"""
     WITH {PLACES_CTE},
+    {token_owner_cte(db)},
     ml AS (
         SELECT media_item_id, title, description, data_language,
                ROW_NUMBER() OVER (
@@ -772,32 +832,32 @@ def media_for(
         SELECT mc.media_item_id, 'person' AS kind, NULL AS fact_id, NULL AS gedcom_tag,
                i.individual_id AS person_id, NULL AS family_id
         FROM media_item_to_item_connection mc
-        JOIN token_on_item t ON t.token_on_item_id = mc.external_token_on_item_id
-        JOIN individual_main_data i ON i.individual_id = t.entity_id AND i.delete_flag = 0
-        WHERE mc.delete_flag = 0 AND t.item_type = {ITEM_TYPE_INDIVIDUAL}
+        JOIN token_owner o ON o.token_on_item_id = mc.external_token_on_item_id
+        JOIN individual_main_data i ON i.individual_id = o.owner_id AND i.delete_flag = 0
+        WHERE mc.delete_flag = 0 AND o.item_type = {ITEM_TYPE_INDIVIDUAL}
         UNION ALL
         SELECT mc.media_item_id, 'fact', f.individual_fact_id, f.token,
                i.individual_id, NULL
         FROM media_item_to_item_connection mc
-        JOIN token_on_item t ON t.token_on_item_id = mc.external_token_on_item_id
+        JOIN token_owner o ON o.token_on_item_id = mc.external_token_on_item_id
         JOIN individual_fact_main_data f
-          ON f.individual_fact_id = t.entity_id AND f.delete_flag = 0
+          ON f.individual_fact_id = o.owner_id AND f.delete_flag = 0
         JOIN individual_main_data i ON i.individual_id = f.individual_id AND i.delete_flag = 0
-        WHERE mc.delete_flag = 0 AND t.item_type = {ITEM_TYPE_INDIVIDUAL_FACT}
+        WHERE mc.delete_flag = 0 AND o.item_type = {ITEM_TYPE_INDIVIDUAL_FACT}
         UNION ALL
         SELECT mc.media_item_id, 'family', NULL, NULL, NULL, f.family_id
         FROM media_item_to_item_connection mc
-        JOIN token_on_item t ON t.token_on_item_id = mc.external_token_on_item_id
-        JOIN family_main_data f ON f.family_id = t.entity_id AND f.delete_flag = 0
-        WHERE mc.delete_flag = 0 AND t.item_type = {ITEM_TYPE_FAMILY}
+        JOIN token_owner o ON o.token_on_item_id = mc.external_token_on_item_id
+        JOIN family_main_data f ON f.family_id = o.owner_id AND f.delete_flag = 0
+        WHERE mc.delete_flag = 0 AND o.item_type = {ITEM_TYPE_FAMILY}
         UNION ALL
         SELECT mc.media_item_id, 'family_fact', ff.family_fact_id, ff.token, NULL, f.family_id
         FROM media_item_to_item_connection mc
-        JOIN token_on_item t ON t.token_on_item_id = mc.external_token_on_item_id
+        JOIN token_owner o ON o.token_on_item_id = mc.external_token_on_item_id
         JOIN family_fact_main_data ff
-          ON ff.family_fact_id = t.entity_id AND ff.delete_flag = 0
+          ON ff.family_fact_id = o.owner_id AND ff.delete_flag = 0
         JOIN family_main_data f ON f.family_id = ff.family_id AND f.delete_flag = 0
-        WHERE mc.delete_flag = 0 AND t.item_type = {ITEM_TYPE_FAMILY_FACT}
+        WHERE mc.delete_flag = 0 AND o.item_type = {ITEM_TYPE_FAMILY_FACT}
     )
     {image_cte},
     page AS (
@@ -965,11 +1025,12 @@ def statistics(db: FtbDatabase, lang: int, metrics: list[str]) -> dict[str, Any]
         with_death = documented("f.token IN ('DEAT','BURI') AND f.sorted_date <> 999999999")
         with_place = documented("f.place_id IS NOT NULL")
         cited = db.scalar(
-            "SELECT COUNT(DISTINCT t.entity_id) FROM citation_main_data c "
-            "JOIN token_on_item t ON t.token_on_item_id = c.external_token_on_item_id "
+            f"WITH {token_owner_cte(db)} "
+            "SELECT COUNT(DISTINCT o.owner_id) FROM citation_main_data c "
+            "JOIN token_owner o ON o.token_on_item_id = c.external_token_on_item_id "
             "JOIN individual_main_data owner "
-            "  ON owner.individual_id = t.entity_id AND owner.delete_flag = 0 "
-            "WHERE c.delete_flag = 0 AND t.item_type = :itype",
+            "  ON owner.individual_id = o.owner_id AND owner.delete_flag = 0 "
+            "WHERE c.delete_flag = 0 AND o.item_type = :itype",
             {"itype": ITEM_TYPE_INDIVIDUAL},
         )
 

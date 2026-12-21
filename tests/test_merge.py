@@ -1,0 +1,212 @@
+"""Merging a duplicate person must lose nothing and leave no dangling rows."""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from ftb_mcp import edit
+from tests.conftest import SAMPLE
+
+KEEP, DROP, WIFE, DUP_FAMILY = 3, 1003, 4, 900
+
+
+def _copy_row(con: sqlite3.Connection, table: str, key: str, value: int, **changes: object) -> int:
+    cols = [r[1] for r in con.execute(f'PRAGMA table_info("{table}")')]
+    values = con.execute(f"SELECT * FROM {table} WHERE {key}=?", (value,)).fetchone()
+    row = dict(zip(cols, values, strict=True))
+    row.update(changes)
+    names = ", ".join(row)
+    marks = ", ".join("?" for _ in row)
+    return con.execute(
+        f"INSERT INTO {table} ({names}) VALUES ({marks})", tuple(row.values())
+    ).lastrowid
+
+
+def _place(con: sqlite3.Connection, text: str) -> int:
+    pid = con.execute("INSERT INTO places_main_data DEFAULT VALUES").lastrowid
+    con.execute(
+        "INSERT INTO places_lang_data (place_id, data_language, place) VALUES (?,16,?)", (pid, text)
+    )
+    return pid
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    """Sample tree plus person 1003, a duplicate of person 3 recorded in a second family."""
+    path = tmp_path / "Database" / "tree.ftb"
+    path.parent.mkdir()
+    shutil.copyfile(SAMPLE, path)
+    con = sqlite3.connect(path)
+    token = con.execute("SELECT max(token_on_item_id) FROM token_on_item").fetchone()[0] + 1
+    # the main-row token carries a temporary negative entity id, as FTB leaves after a sync
+    con.execute("INSERT INTO token_on_item VALUES (?, -77, 1)", (token,))
+    _copy_row(
+        con,
+        "individual_main_data",
+        "individual_id",
+        KEEP,
+        individual_id=DROP,
+        guid="dup",
+        token_on_item_id=token,
+    )
+    ds = _copy_row(
+        con,
+        "individual_data_set",
+        "individual_id",
+        KEEP,
+        individual_data_set_id=None,
+        individual_id=DROP,
+        token_on_item_id=None,
+    )
+    for (lang_id,) in con.execute(
+        "SELECT individual_lang_data_id FROM individual_lang_data l JOIN individual_data_set d "
+        "USING(individual_data_set_id) WHERE d.individual_id=?",
+        (KEEP,),
+    ).fetchall():
+        _copy_row(
+            con,
+            "individual_lang_data",
+            "individual_lang_data_id",
+            lang_id,
+            individual_lang_data_id=None,
+            individual_data_set_id=ds,
+        )
+    keep_birth_place = con.execute(
+        "SELECT place FROM places_lang_data WHERE place_id=(SELECT place_id FROM "
+        "individual_fact_main_data WHERE individual_fact_id=10)"
+    ).fetchone()
+    # identical birth (folds), a death with another date (kept side by side)
+    _copy_row(
+        con,
+        "individual_fact_main_data",
+        "individual_fact_id",
+        10,
+        individual_fact_id=5010,
+        individual_id=DROP,
+        token_on_item_id=None,
+        guid="b",
+        place_id=_place(con, keep_birth_place[0]) if keep_birth_place else None,
+    )
+    _copy_row(
+        con,
+        "individual_fact_main_data",
+        "individual_fact_id",
+        11,
+        individual_fact_id=5011,
+        individual_id=DROP,
+        token_on_item_id=None,
+        guid="d",
+        sorted_date=18230101,
+        date="1823",
+        place_id=_place(con, "Serniki"),
+    )
+    con.execute(
+        "INSERT INTO individual_fact_lang_data (individual_fact_id, data_language, header) "
+        "VALUES (5010, 16, 'akt 1-1760-Serniki')"
+    )
+    # a second family recording the same couple
+    con.execute(
+        "INSERT INTO family_main_data (family_id, status, guid) VALUES (?, 0, 'f')", (DUP_FAMILY,)
+    )
+    for person, role in ((DROP, 2), (WIFE, 3)):
+        con.execute(
+            "INSERT INTO family_individual_connection (family_id, individual_id, "
+            "individual_role_type) VALUES (?,?,?)",
+            (DUP_FAMILY, person, role),
+        )
+    cit = con.execute("SELECT citation_id FROM citation_main_data LIMIT 1").fetchone()[0]
+    _copy_row(
+        con,
+        "citation_main_data",
+        "citation_id",
+        cit,
+        citation_id=9001,
+        external_token_on_item_id=token,
+        token_on_item_id=None,
+    )
+    con.commit()
+    con.close()
+    return path
+
+
+def _session(project: Path) -> edit.Session:
+    return edit.Session(project, project.parent.parent / "Backup")
+
+
+def test_merge_folds_identical_and_keeps_conflicts(project: Path) -> None:
+    s = _session(project)
+    report = s.merge_persons(KEEP, DROP)
+    s.commit(check_running=False)
+
+    assert [f["fact"] for f in report["facts_folded"]] == [5010]
+    assert report["conflicts"] and report["conflicts"][0]["fact"] == 5011
+    con = sqlite3.connect(project)
+    assert (
+        con.execute(
+            "SELECT count(*) FROM individual_main_data WHERE individual_id=?", (DROP,)
+        ).fetchone()[0]
+        == 0
+    )
+    tags = sorted(
+        t
+        for (t,) in con.execute(
+            "SELECT token FROM individual_fact_main_data WHERE individual_id=?", (KEEP,)
+        )
+    )
+    assert tags.count("BIRT") == 1 and tags.count("DEAT") == 2
+    # the folded birth's description survived on the kept fact
+    assert (
+        "akt 1-1760-Serniki"
+        in con.execute(
+            "SELECT group_concat(header) FROM individual_fact_lang_data WHERE individual_fact_id=10"
+        ).fetchone()[0]
+    )
+    # family link moved; both families now record the same couple and are reported
+    assert (
+        con.execute(
+            "SELECT individual_id FROM family_individual_connection WHERE family_id=? "
+            "AND individual_role_type=2",
+            (DUP_FAMILY,),
+        ).fetchone()[0]
+        == KEEP
+    )
+    assert any(DUP_FAMILY in fams for fams in report["duplicate_families"])
+    # the person citation now hangs on the keeper's main-row token
+    keep_token = con.execute(
+        "SELECT token_on_item_id FROM individual_main_data WHERE individual_id=?", (KEEP,)
+    ).fetchone()[0]
+    assert (
+        con.execute(
+            "SELECT external_token_on_item_id FROM citation_main_data WHERE citation_id=9001"
+        ).fetchone()[0]
+        == keep_token
+    )
+    assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+    for table, col in (
+        ("individual_fact_main_data", "individual_id"),
+        ("family_individual_connection", "individual_id"),
+        ("individual_data_set", "individual_id"),
+    ):
+        assert (
+            con.execute(f"SELECT count(*) FROM {table} WHERE {col}=?", (DROP,)).fetchone()[0] == 0
+        )
+
+
+def test_merge_preview_writes_nothing(project: Path) -> None:
+    before = hashlib.sha256(project.read_bytes()).hexdigest()
+    s = _session(project)
+    s.merge_persons(KEEP, DROP)
+    s.rollback()
+    assert hashlib.sha256(project.read_bytes()).hexdigest() == before
+
+
+def test_merge_refuses_different_genders(project: Path) -> None:
+    s = _session(project)
+    with pytest.raises(edit.EditError):
+        s.merge_persons(KEEP, WIFE)
+    s.rollback()

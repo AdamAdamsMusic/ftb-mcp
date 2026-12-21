@@ -1,9 +1,11 @@
 """MCP server exposing a Family Tree Builder or GEDCOM file over HTTP.
 
-Read-only by construction: an .ftb file is opened with SQLite's ``mode=ro`` URI, a
-GEDCOM file is read once into an in-memory copy, and no tool writes. Every tool
-returns plain JSON-serialisable data; media tools return textual metadata only and
-never image bytes or file paths.
+Read-only by default: an .ftb file is opened with SQLite's ``mode=ro`` URI, a GEDCOM
+file is read once into an in-memory copy, and the read tools never write. When the
+server is started with ``--project`` pointing at a live .ftb file, the write tools
+``edit_tree`` and ``merge_persons`` are enabled: they preview by default, apply only
+on request after an automatic backup, and refresh the server's read-only copy. Media
+tools return textual metadata only and never image bytes or file paths.
 """
 
 from __future__ import annotations
@@ -13,13 +15,14 @@ import logging
 import os
 import sys
 import threading
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from . import consistency, facts, queries
+from . import consistency, edit, facts, queries
 from .db import FtbDatabase, FtbDatabaseError
 from .gedcom_import import open_gedcom
 from .graph import TreeIndex
@@ -43,12 +46,18 @@ mcp = MCPServer(
     title="Family Tree Builder",
     version="0.1.0",
     instructions=(
-        "Read-only access to a genealogy database exported from MyHeritage Family "
-        "Tree Builder, either as an .ftb file or as GEDCOM. "
-        "Start with get_tree_info to learn the tree's size, languages and date span. "
-        "Find people with search_persons (name matching ignores case and diacritics, "
-        "so 'Kafkova' matches 'Kafková'), then use the returned person_id with "
-        "get_person for a full profile. Use get_relatives, get_ancestors, "
+        "Access to a genealogy database exported from MyHeritage Family Tree Builder, "
+        "either as an .ftb file or as GEDCOM. Read tools work against either source. "
+        "When the server is started with --project pointing at the live .ftb file, "
+        "write tools edit_tree and merge_persons are enabled. Both default to a preview "
+        "that changes nothing: always preview first, show the user the result, and pass "
+        "apply=true only after the user confirms. MyHeritage Family Tree Builder must "
+        "be closed to apply; every apply makes an automatic backup in the project's "
+        "Backup folder, and changes reach MyHeritage on the next Family Tree Builder "
+        "sync. Start with get_tree_info to learn the tree's size, languages and date "
+        "span. Find people with search_persons (name matching ignores case and "
+        "diacritics, so 'Kafkova' matches 'Kafková'), then use the returned person_id "
+        "with get_person for a full profile. Use get_relatives, get_ancestors, "
         "get_descendants and find_relationship_path to explore how people connect. "
         "Genealogical dates are often approximate: a date may be a range or carry a "
         "BEF/AFT/BET qualifier, exposed as year_from/year_to alongside the original "
@@ -66,6 +75,8 @@ class _State:
         self.default_lang: int = 20
         self._indexes: dict[int, TreeIndex] = {}
         self._lock = threading.RLock()
+        self.project: Path | None = None
+        self.db_path: Path | None = None
 
     def open(self, path: str, language: str | None, gedcom: bool | None = None) -> None:
         """Open a tree.
@@ -83,6 +94,7 @@ class _State:
             if self.db is not None:
                 self.db.close()
             self.db = opened
+            self.db_path = None if gedcom else Path(path).expanduser().resolve()
             # Indexes belong to the file they were built from; a reopen must not serve
             # people from the previous tree.
             self._indexes.clear()
@@ -743,6 +755,216 @@ def check_consistency(
         raise ToolError(str(exc)) from exc
 
 
+# ------------------------------------------------------------------------- write tools
+
+
+def _require_project() -> Path:
+    if state.project is None:
+        raise ToolError("writes disabled: start the server with --project")
+    project = Path(state.project).expanduser().resolve()
+    if not project.is_file():
+        raise ToolError(f"project file not found: {project}")
+    return project
+
+
+def _rollback_quietly(session: edit.Session) -> None:
+    """Best-effort cleanup after a failed edit; commit may already have closed the DB."""
+    with suppress(Exception):
+        session.rollback()
+
+
+def _refresh_read_copy(project: Path) -> None:
+    """Replace the read-only copy the server queries with the freshly committed project."""
+    with state._lock:
+        read = state.db_path
+        if read is None:
+            return
+        read = Path(read).expanduser().resolve()
+        if read == project.resolve():
+            return
+        lang = state.default_lang
+        if state.db is not None:
+            state.db.close()
+            state.db = None
+        new = Path(str(read) + ".new")
+        new.unlink(missing_ok=True)
+        try:
+            edit._sqlite_copy(project, new)
+            os.replace(new, read)
+        except Exception:
+            new.unlink(missing_ok=True)
+            raise
+        for suffix in ("-wal", "-shm"):
+            Path(str(read) + suffix).unlink(missing_ok=True)
+        state.open(str(read), str(lang), gedcom=False)
+
+
+_OPERATION_FIELDS: dict[str, tuple[str, ...]] = {
+    "set_date": ("kind", "fact_id", "date"),
+    "set_place": ("kind", "fact_id", "place"),
+    "set_description": ("kind", "fact_id", "text", "mode"),
+    "add_fact": ("person_id", "tag"),
+    "replace_spouse": ("family_id", "old_person_id", "new_person_id"),
+    "attach_image": ("kind", "fact_id", "path", "title"),
+}
+
+
+def _validate_operations(operations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not isinstance(operations, list):
+        raise ToolError("operations must be a list of objects")
+    for index, op in enumerate(operations):
+        if not isinstance(op, dict):
+            raise ToolError(f"operation {index}: must be an object")
+        name = op.get("op")
+        if not isinstance(name, str) or not name:
+            raise ToolError(f"operation {index}: missing field 'op'")
+        if name not in _OPERATION_FIELDS:
+            choices = ", ".join(sorted(_OPERATION_FIELDS))
+            raise ToolError(f"operation {index}: unknown op {name!r}; expected one of {choices}")
+        for field in _OPERATION_FIELDS[name]:
+            if field not in op:
+                raise ToolError(f"operation {index} ({name}): missing field {field!r}")
+        if name == "set_description" and op["mode"] not in ("replace", "append"):
+            raise ToolError(
+                f"operation {index} (set_description): mode must be 'replace' or 'append'"
+            )
+    return operations
+
+
+def _apply_operation(session: edit.Session, op: dict[str, Any]) -> None:
+    name = op["op"]
+    if name == "set_date":
+        session.set_date(op["kind"], op["fact_id"], op["date"])
+    elif name == "set_place":
+        session.set_place(op["kind"], op["fact_id"], op["place"])
+    elif name == "set_description":
+        kind, fact_id, text, mode = op["kind"], op["fact_id"], op["text"], op["mode"]
+        if mode == "replace":
+            session.set_description(kind, fact_id, text)
+            return
+        if kind not in ("individual", "family"):
+            raise edit.EditError("kind must be individual or family")
+        key = f"{kind}_fact_id"
+        lang_table = f"{kind}_fact_lang_data"
+        row = session.db.execute(
+            f"SELECT header FROM {lang_table} WHERE {key}=? AND data_language=?",
+            (fact_id, edit.POLISH),
+        ).fetchone()
+        current = row[0] if row and row[0] else ""
+        session.set_description(kind, fact_id, f"{current}|{text}" if current else text)
+    elif name == "add_fact":
+        session.add_individual_fact(
+            op["person_id"],
+            op["tag"],
+            op.get("date"),
+            op.get("place"),
+            op.get("description"),
+        )
+    elif name == "replace_spouse":
+        session.replace_spouse(op["family_id"], op["old_person_id"], op["new_person_id"])
+    elif name == "attach_image":
+        session.attach_image(op["kind"], op["fact_id"], Path(op["path"]), op["title"])
+
+
+@mcp.tool(
+    description=(
+        "Edit the live Family Tree Builder (.ftb) tree. Each operation is one of: "
+        "{op:'set_date', kind, fact_id, date|null}, "
+        "{op:'set_place', kind, fact_id, place}, "
+        "{op:'set_description', kind, fact_id, text, mode:'replace'|'append'} "
+        "(append joins with '|' to the current Polish description), "
+        "{op:'add_fact', person_id, tag, date?, place?, description?}, "
+        "{op:'replace_spouse', family_id, old_person_id, new_person_id}, or "
+        "{op:'attach_image', kind, fact_id, path, title}; kind is 'individual' or "
+        "'family'. Preview first (apply=false, the default): nothing is written and the "
+        "returned changes list is exactly what would happen. Call again with apply=true "
+        "only after the user confirms. MyHeritage Family Tree Builder must be closed to "
+        "apply. Every apply makes an automatic backup in the project's Backup folder and "
+        "refreshes the server's read copy; changes reach MyHeritage on the next Family "
+        "Tree Builder sync."
+    )
+)
+def edit_tree(operations: list[dict[str, Any]], apply: bool = False) -> dict[str, Any]:
+    project = _require_project()
+    validated = _validate_operations(operations)
+    session = edit.Session(project, project.parent.parent / "Backup")
+    done = False
+    try:
+        try:
+            for op in validated:
+                _apply_operation(session, op)
+            changes = list(session.log)
+            if not apply:
+                running = edit.ftb_running()
+                result = {
+                    "mode": "preview",
+                    "changes": changes,
+                    "ftb_running": running,
+                    "note": "nothing written",
+                }
+                session.rollback()
+                done = True
+                return result
+            backup = session.commit()
+            done = True
+        except edit.EditError as exc:
+            raise ToolError(str(exc)) from exc
+    finally:
+        if not done:
+            _rollback_quietly(session)
+    _refresh_read_copy(project)
+    return {"mode": "applied", "changes": changes, "backup": str(backup)}
+
+
+@mcp.tool(
+    description=(
+        "Merge one duplicate person (drop_id) into another (keep_id) in the live Family "
+        "Tree Builder (.ftb) tree, folding equal names and facts and moving everything "
+        "else to the kept person, and return a report of folded, moved and conflicting "
+        "items. Preview first (apply=false, the default): nothing is written and the "
+        "report shows exactly what would be merged. Call again with apply=true only "
+        "after the user confirms. MyHeritage Family Tree Builder must be closed to "
+        "apply. Every apply makes an automatic backup in the project's Backup folder and "
+        "refreshes the server's read copy; changes reach MyHeritage on the next Family "
+        "Tree Builder sync."
+    )
+)
+def merge_persons(keep_id: int, drop_id: int, apply: bool = False) -> dict[str, Any]:
+    project = _require_project()
+    session = edit.Session(project, project.parent.parent / "Backup")
+    done = False
+    try:
+        try:
+            report = session.merge_persons(keep_id, drop_id)
+            changes = list(session.log)
+            if not apply:
+                running = edit.ftb_running()
+                result = {
+                    "mode": "preview",
+                    "report": report,
+                    "changes": changes,
+                    "ftb_running": running,
+                }
+                session.rollback()
+                done = True
+                return result
+            backup = session.commit()
+            done = True
+        except edit.EditError as exc:
+            raise ToolError(str(exc)) from exc
+    finally:
+        if not done:
+            _rollback_quietly(session)
+    _refresh_read_copy(project)
+    return {
+        "mode": "applied",
+        "report": report,
+        "changes": changes,
+        "backup": str(backup),
+        "ftb_running": False,
+    }
+
+
 # ------------------------------------------------------------------------- entrypoint
 
 
@@ -762,6 +984,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("FTB_GEDCOM_PATH"),
         help="Path to a GEDCOM file (or set FTB_GEDCOM_PATH). Loaded into memory; the "
         "file itself is never modified.",
+    )
+    parser.add_argument(
+        "--project",
+        default=os.environ.get("FTB_PROJECT"),
+        help="Path to the live .ftb file to edit (or set FTB_PROJECT). Write tools "
+        "edit_tree and merge_persons are enabled only when this is set; backups go in "
+        "the Backup folder next to its Database folder.",
     )
     parser.add_argument("--host", default=os.environ.get("FTB_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("FTB_PORT", "8000")))
@@ -808,6 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
     except FtbDatabaseError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
+    state.project = Path(args.project).expanduser().resolve() if args.project else None
 
     db = state.database()
     index = state.index(state.default_lang)

@@ -13,6 +13,7 @@ from .queries import (
     _fact_row,
     citations_for,
     notes_for,
+    token_owner_cte,
 )
 from .schema import (
     CHILD_ROLES,
@@ -21,7 +22,7 @@ from .schema import (
 )
 
 
-def _fact_sql(kind: str) -> str:
+def _fact_sql(db: FtbDatabase, kind: str) -> str:
     if kind == "individual":
         table, id_col, owner_table, owner_col, extra = (
             "individual_fact_main_data",
@@ -41,18 +42,18 @@ def _fact_sql(kind: str) -> str:
         )
         lang_table, lang_id_col = "family_fact_lang_data", "family_fact_id"
     return f"""
-        WITH {PLACES_CTE}, lang AS (
+        WITH {PLACES_CTE}, {token_owner_cte(db)}, lang AS (
             SELECT {lang_id_col}, header, {"cause_of_death, " if kind == "individual" else ""}
                    data_language,
                    ROW_NUMBER() OVER (PARTITION BY {lang_id_col}
                      ORDER BY {LANG_RANK.format(col="data_language")}) AS rn
             FROM {lang_table}
         ), media AS (
-            SELECT t.entity_id AS fact_id, group_concat(c.media_item_id) AS media_ids
+            SELECT o.owner_id AS fact_id, group_concat(c.media_item_id) AS media_ids
             FROM media_item_to_item_connection c
-            JOIN token_on_item t ON t.token_on_item_id = c.external_token_on_item_id
-            WHERE c.delete_flag = 0 AND t.item_type = :item_type
-            GROUP BY t.entity_id
+            JOIN token_owner o ON o.token_on_item_id = c.external_token_on_item_id
+            WHERE c.delete_flag = 0 AND o.item_type = :item_type
+            GROUP BY o.owner_id
         )
         SELECT f.{id_col} AS fact_id, f.token, f.fact_type, {extra}
                f.date, f.sorted_date, f.lower_bound_search_date, f.upper_bound_search_date,
@@ -116,7 +117,7 @@ def _query_kind(
     has_media: bool | None,
 ) -> list[dict[str, Any]]:
     item_type = ITEM_TYPE_INDIVIDUAL_FACT if kind == "individual" else ITEM_TYPE_FAMILY_FACT
-    rows = db.query(_fact_sql(kind), {"lang": lang, "item_type": item_type})
+    rows = db.query(_fact_sql(db, kind), {"lang": lang, "item_type": item_type})
     text_needle, place_needle = fold(text), fold(place)
     wanted_tags = {tag.upper() for tag in tags} if tags else None
     matches: list[dict[str, Any]] = []
@@ -205,7 +206,7 @@ def get_fact(
     item_type = ITEM_TYPE_INDIVIDUAL_FACT if kind == "individual" else ITEM_TYPE_FAMILY_FACT
     id_column = "individual_fact_id" if kind == "individual" else "family_fact_id"
     row = db.query_one(
-        _fact_sql(kind) + f" AND f.{id_column} = :fact_id",
+        _fact_sql(db, kind) + f" AND f.{id_column} = :fact_id",
         {"lang": lang, "item_type": item_type, "fact_id": fact_id},
     )
     if row is None:

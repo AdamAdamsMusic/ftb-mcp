@@ -4,15 +4,16 @@
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue)](pyproject.toml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-A read-only MCP server exposing genealogy data from a MyHeritage **Family Tree Builder**
-(`.ftb`) file or a **GEDCOM** (`.ged`) export over HTTP.
+A read-only-by-default MCP server exposing genealogy data from a MyHeritage **Family Tree
+Builder** (`.ftb`) file or a **GEDCOM** (`.ged`) export over HTTP. An optional live-edit
+mode (`--project`) exposes preview-first write tools for an `.ftb` project file.
 
 `.ftb` files are plain SQLite databases, but the format is undocumented. This repository
 contains both the server and — in [Format notes](#format-notes) — the results of reverse
 engineering the schema against a real 1864-person tree.
 
 The FTB schema is also the server's internal representation: a GEDCOM file is imported
-into an in-memory database of that shape, so all 18 tools work identically against
+into an in-memory database of that shape, so all read tools work identically against
 either source. See [GEDCOM support](#gedcom-support).
 
 ## Install
@@ -30,12 +31,14 @@ ftb-mcp --gedcom-path kafkova.ged                  # a GEDCOM export instead
 ftb-mcp --db-path kafkova.ged                      # .ged/.gedcom is detected too
 ftb-mcp --db-path kafkova.ftb --host 0.0.0.0 --port 9000 --path /mcp
 ftb-mcp --db-path kafkova.ftb --transport stdio    # for stdio-based clients
+ftb-mcp --db-path read-copy.ftb --project live/tree.ftb  # enable write tools
 ```
 
 | Option | Env var | Default |
 |---|---|---|
 | `--db-path` | `FTB_DB_PATH` | — |
 | `--gedcom-path` | `FTB_GEDCOM_PATH` | — |
+| `--project` | `FTB_PROJECT` | — |
 | `--host` | `FTB_HOST` | `127.0.0.1` |
 | `--port` | `FTB_PORT` | `8000` |
 | `--language` | `FTB_LANGUAGE` | the file's own project language |
@@ -45,7 +48,10 @@ ftb-mcp --db-path kafkova.ftb --transport stdio    # for stdio-based clients
 Exactly one of `--db-path` / `--gedcom-path` is required.
 
 An `.ftb` file is opened with SQLite's `mode=ro` URI; a GEDCOM file is read once into
-memory. No tool writes, and there is no code path that can modify either file.
+memory. Without `--project`, no tool writes and there is no code path that can modify
+either file. `--project` names the live `.ftb` file the write tools edit; when it is
+omitted, `edit_tree` and `merge_persons` refuse with a "writes disabled" error. Backups
+are written to the `Backup` folder next to the project's `Database` folder.
 
 ### Registering with Claude Code
 
@@ -54,6 +60,19 @@ claude mcp add --transport http ftb http://127.0.0.1:8000/mcp
 ```
 
 ## Tools
+
+**Write tools** (enabled only when the server is started with `--project`)
+
+| Tool | Purpose |
+|---|---|
+| `edit_tree` | Apply a list of operations to the live `.ftb`: set or clear a fact date, set a place, replace/append a fact description, add an individual fact, replace a spouse link, or attach an image |
+| `merge_persons` | Merge a duplicate person (`drop_id`) into another (`keep_id`), folding equal names and facts and moving the rest, with a report |
+
+Both tools **preview first**: `apply=false` is the default and writes nothing. Show the
+preview to the user and call again with `apply=true` only after confirmation. MyHeritage
+Family Tree Builder must be closed to apply. Every apply makes an automatic timestamped
+backup in the `Backup` folder and refreshes the server's read copy; changes reach
+MyHeritage on the next Family Tree Builder sync.
 
 **Discovery**
 

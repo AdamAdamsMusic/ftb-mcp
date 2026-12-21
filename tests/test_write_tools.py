@@ -66,6 +66,30 @@ def add_merge_tables(project: Path) -> None:
         con.close()
 
 
+def add_source_tables(project: Path) -> None:
+    """The sample fixture omits the repository tables a real FTB file has."""
+    con = sqlite3.connect(project)
+    try:
+        con.executescript(
+            "CREATE TABLE repository_main_data ("
+            "repository_id INTEGER PRIMARY KEY NOT NULL, "
+            "phone1 varchar(255) default '', phone2 varchar(255) default '', "
+            "fax varchar(255) default '', email varchar(255) default '', "
+            "website TEXT default '', delete_flag tinyint UNSIGNED default 0, "
+            "token_on_item_id INT NULL DEFAULT NULL, guid VARCHAR(255) DEFAULT '', "
+            "FOREIGN KEY(token_on_item_id) REFERENCES token_on_item(token_on_item_id) "
+            "ON DELETE SET NULL);"
+            "CREATE TABLE repository_lang_data ("
+            "repository_lang_data_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "repository_id INT NOT NULL, data_language TINYINT UNSIGNED NOT NULL default 0, "
+            "name TEXT default '', address TEXT default '', "
+            "FOREIGN KEY(repository_id) REFERENCES repository_main_data(repository_id) "
+            "ON DELETE CASCADE ON UPDATE CASCADE);"
+        )
+    finally:
+        con.close()
+
+
 def polish_header(db: sqlite3.Connection, fact_id: int) -> str | None:
     row = db.execute(
         "SELECT header FROM individual_fact_lang_data "
@@ -496,4 +520,116 @@ async def test_fact_operations_refuse_unsafe_edits_and_write_nothing(write_tree,
     with pytest.raises(ToolError, match=match):
         await call("edit_tree", operations=operations, apply=True)
     assert project.read_bytes() == before
+    assert backups_of(project) == []
+
+
+@pytest.mark.anyio
+async def test_source_operations_chain_refs_preview_then_apply(write_tree):
+    project, _ = write_tree
+    add_source_tables(project)
+    before = project.read_bytes()
+    operations = [
+        {"op": "add_repository", "name": "AP Lublin", "address": "Lublin", "ref": "r"},
+        {
+            "op": "add_source",
+            "title": "Serniki akta",
+            "author": "AP Lublin",
+            "type": "parafia",
+            "repository_id": "$r",
+            "ref": "s",
+        },
+        {
+            "op": "add_citation",
+            "source_id": "$s",
+            "kind": "individual_fact",
+            "target_id": 1,
+            "page": "akt 1-1735",
+            "description": "akt urodzenia",
+            "ref": "c",
+        },
+    ]
+
+    preview = await call("edit_tree", operations=operations)
+    assert preview["mode"] == "preview"
+    assert set(preview["created"]) == {"r", "s", "c"}
+    assert project.read_bytes() == before
+    assert backups_of(project) == []
+
+    applied = await call("edit_tree", operations=operations, apply=True)
+    assert applied["mode"] == "applied"
+    assert applied["created"] == preview["created"]
+    repo = applied["created"]["r"]
+    source = applied["created"]["s"]
+    citation = applied["created"]["c"]
+    assert Path(applied["backup"]).exists()
+    con = sqlite3.connect(project)
+    try:
+        assert con.execute(
+            "SELECT name, address FROM repository_lang_data "
+            "WHERE repository_id=? AND data_language=?",
+            (repo, edit.POLISH),
+        ).fetchone() == ("AP Lublin", "Lublin")
+        assert con.execute(
+            "SELECT l.title, l.author, l.type, s.repository_id FROM source_lang_data l "
+            "JOIN source_main_data s USING(source_id) "
+            "WHERE l.source_id=? AND l.data_language=?",
+            (source, edit.POLISH),
+        ).fetchone() == ("Serniki akta", "AP Lublin", "parafia", repo)
+        row = con.execute(
+            "SELECT page, confidence, source_id, external_token_on_item_id "
+            "FROM citation_main_data WHERE citation_id=?",
+            (citation,),
+        ).fetchone()
+        assert row[:3] == ("akt 1-1735", 4, source)
+        token = con.execute(
+            "SELECT token_on_item_id FROM individual_fact_main_data WHERE individual_fact_id=1"
+        ).fetchone()[0]
+        assert row[3] == token
+        assert con.execute(
+            "SELECT description FROM citation_lang_data WHERE citation_id=? AND data_language=?",
+            (citation, edit.POLISH),
+        ).fetchone() == ("akt urodzenia",)
+        assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        con.close()
+    assert server.state.database().scalar("SELECT count(*) FROM repository_main_data") == 1
+    assert (
+        server.state.database().scalar(
+            "SELECT count(*) FROM source_main_data WHERE source_id=?", (source,)
+        )
+        == 1
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("operations", "match"),
+    [
+        (
+            [{"op": "add_citation", "source_id": 1, "kind": "note", "target_id": 1}],
+            "kind must be",
+        ),
+        (
+            [
+                {
+                    "op": "add_citation",
+                    "source_id": 999,
+                    "kind": "person",
+                    "target_id": 1,
+                }
+            ],
+            "source 999 not found",
+        ),
+    ],
+)
+async def test_source_operations_refuse_invalid_input_and_write_nothing(
+    write_tree, operations, match
+):
+    project, read_copy = write_tree
+    before_project = project.read_bytes()
+    before_read = read_copy.read_bytes()
+    with pytest.raises(ToolError, match=match):
+        await call("edit_tree", operations=operations, apply=True)
+    assert project.read_bytes() == before_project
+    assert read_copy.read_bytes() == before_read
     assert backups_of(project) == []

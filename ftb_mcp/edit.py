@@ -715,6 +715,323 @@ class Session:
         self.log.append(f"{kind} fact {fact_id}: attached media {media_id} '{title}'")
         return media_id
 
+    # -- sources, repositories and citations
+    SOURCE_FIELDS = ("title", "author", "publisher", "abbreviation", "text", "type")
+    CITATION_KINDS = ("person", "family", "individual_fact", "family_fact")
+
+    def _require_repository_tables(self) -> None:
+        """Raise a readable error when the tree lacks the repository tables."""
+        if not (
+            self._has_table("repository_main_data") and self._has_table("repository_lang_data")
+        ):
+            raise EditError("this tree has no repository tables")
+
+    def _next_table_id(self, table: str, key: str) -> int:
+        """Next local id for a table FTB has no observable id counter for."""
+        used = self.db.execute(
+            f"SELECT max({key}) FROM {table} WHERE {key} < ?", (LOCAL_ID_LIMIT,)
+        ).fetchone()[0]
+        return (used or 0) + 1
+
+    def add_repository(
+        self,
+        name: str,
+        *,
+        address: str = "",
+        website: str = "",
+        email: str = "",
+        phone: str = "",
+    ) -> int:
+        """Create a repository with one Polish name/address row; returns its id.
+
+        FTB's repository INSERT writes ``phone`` into ``phone1`` and a GUID. Repositories
+        have no observable id counter, so the id is the next unused local id.
+        """
+        self._require_repository_tables()
+        repository_id = self._next_table_id("repository_main_data", "repository_id")
+        self.db.execute(
+            "INSERT INTO repository_main_data (repository_id, phone1, phone2, fax, email, "
+            "website, delete_flag, guid, token_on_item_id) VALUES (?,?,'','',?,?,0,?,NULL)",
+            (repository_id, phone, email, website, uuid.uuid4().hex),
+        )
+        self.db.execute(
+            "INSERT INTO repository_lang_data (repository_id, data_language, name, address) "
+            "VALUES (?,?,?,?)",
+            (repository_id, POLISH, name, address),
+        )
+        self.log.append(f"added repository {repository_id}: {name}")
+        return repository_id
+
+    def add_source(
+        self,
+        title: str,
+        *,
+        author: str = "",
+        publisher: str = "",
+        abbreviation: str = "",
+        text: str = "",
+        type: str = "",
+        repository_id: int | None = None,
+    ) -> int:
+        """Create a source with its FTB token and one Polish language row; returns its id."""
+        self._require_repository_tables()
+        if (
+            repository_id is not None
+            and self.db.execute(
+                "SELECT 1 FROM repository_main_data WHERE repository_id=?", (repository_id,)
+            ).fetchone()
+            is None
+        ):
+            raise EditError(f"repository {repository_id} not found")
+        source_id = self._next_id(8)
+        token = self._next_id(20)
+        now_ms = int(time.time() * 1000)
+        self.db.execute(
+            "INSERT INTO token_on_item (token_on_item_id, entity_id, item_type) VALUES (?,?,8)",
+            (token, source_id),
+        )
+        self.db.execute(
+            "INSERT INTO source_main_data (source_id, create_timestamp, delete_flag, "
+            "token_on_item_id, repository_id) VALUES (?,?,0,?,?)",
+            (source_id, now_ms, token, repository_id),
+        )
+        self.db.execute(
+            "INSERT INTO source_lang_data (source_id, data_language, title, abbreviation, "
+            "author, publisher, agency, text, type, media) VALUES (?,?,?,?,?,?,'',?,?,'')",
+            (source_id, POLISH, title, abbreviation, author, publisher, text, type),
+        )
+        label = f" (repository {repository_id})" if repository_id is not None else ""
+        self.log.append(f"added source {source_id}: {title}{label}")
+        return source_id
+
+    def set_source(self, source_id: int, *, language: int = POLISH, **fields: str) -> None:
+        """Set source text fields in one language row; a row in another language changes
+        only where it held the same text as that row (like ``set_name``)."""
+        unknown = set(fields) - set(self.SOURCE_FIELDS)
+        if unknown or not fields:
+            raise EditError(f"source fields must be among {', '.join(self.SOURCE_FIELDS)}")
+        self._one("SELECT 1 FROM source_main_data WHERE source_id=?", (source_id,))
+        names = list(fields)
+        rows = self.db.execute(
+            f"SELECT source_lang_data_id, data_language, {', '.join(names)} "
+            "FROM source_lang_data WHERE source_id=?",
+            (source_id,),
+        ).fetchall()
+        main = next((r for r in rows if r[1] == language), None)
+        if main is None:
+            raise EditError(f"source {source_id} has no row in language {language}")
+        for row in rows:
+            changes = {
+                name: fields[name]
+                for i, name in enumerate(names)
+                if row is main or (row[2 + i] or "") == (main[2 + i] or "")
+            }
+            if changes:
+                self.db.execute(
+                    f"UPDATE source_lang_data SET {', '.join(f'{n}=?' for n in changes)} "
+                    "WHERE source_lang_data_id=?",
+                    (*changes.values(), row[0]),
+                )
+        shown = ", ".join(f"{name}={value!r}" for name, value in fields.items())
+        label = "" if language == POLISH else f" (language {language})"
+        self.log.append(f"source {source_id}{label}: {shown}")
+
+    def add_citation(
+        self,
+        source_id: int,
+        kind: str,
+        target_id: int,
+        *,
+        page: str = "",
+        description: str = "",
+        confidence: int | None = None,
+    ) -> int:
+        """Cite ``source_id`` on a person, family, individual fact or family fact.
+
+        ``confidence`` is FTB's 0-4 scale (0 not specified, 3 secondary evidence, 4 direct
+        and primary evidence; the schema also allows -1) and defaults to 4, the
+        direct/primary record level of FTB's citation editor.
+        """
+        if kind not in self.CITATION_KINDS:
+            raise EditError(f"kind must be one of {', '.join(self.CITATION_KINDS)}")
+        if confidence is not None and (
+            isinstance(confidence, bool)
+            or not isinstance(confidence, int)
+            or not -1 <= confidence <= 4
+        ):
+            raise EditError("confidence must be an integer from -1 to 4")
+        if (
+            self.db.execute(
+                "SELECT 1 FROM source_main_data WHERE source_id=?", (source_id,)
+            ).fetchone()
+            is None
+        ):
+            raise EditError(f"source {source_id} not found")
+        if kind == "person":
+            table, key, item_type = "individual_main_data", "individual_id", 1
+        elif kind == "family":
+            table, key, item_type = "family_main_data", "family_id", 2
+        elif kind == "individual_fact":
+            table, key, item_type = "individual_fact_main_data", "individual_fact_id", 3
+        else:
+            table, key, item_type = "family_fact_main_data", "family_fact_id", 4
+        row = self.db.execute(
+            f"SELECT token_on_item_id FROM {table} WHERE {key}=?", (target_id,)
+        ).fetchone()
+        if row is None:
+            raise EditError(f"{kind} {target_id} not found")
+        token = row[0]
+        if token is None:
+            token = self._main_token(table, key, target_id, item_type)
+        if kind == "person":
+            owners = [target_id]
+        elif kind == "family":
+            owners = [
+                r[0]
+                for r in self.db.execute(
+                    "SELECT individual_id FROM family_individual_connection WHERE family_id=? "
+                    "AND delete_flag=0 AND individual_role_type IN (2,3)",
+                    (target_id,),
+                )
+            ]
+        elif kind == "individual_fact":
+            owners = self._people_of_fact("individual", target_id)
+        else:
+            owners = self._people_of_fact("family", target_id)
+        citation_id = self._next_id(7)
+        used_confidence = 4 if confidence is None else confidence
+        self.db.execute(
+            "INSERT INTO citation_main_data (citation_id, page, confidence, event_type, "
+            "event_role, date, sorted_date, lower_bound_search_date, upper_bound_search_date, "
+            "delete_flag, source_id, token_on_item_id, external_token_on_item_id) "
+            "VALUES (?,?,?,'','','',?,?,?,0,?,NULL,?)",
+            (
+                citation_id,
+                page,
+                used_confidence,
+                UNDATED,
+                UNDATED,
+                UNDATED,
+                source_id,
+                token,
+            ),
+        )
+        if description:
+            self.db.execute(
+                "INSERT INTO citation_lang_data (citation_id, data_language, description) "
+                "VALUES (?,?,?)",
+                (citation_id, POLISH, description),
+            )
+        self.touched.update(owners)
+        self.log.append(f"{kind} {target_id}: added citation {citation_id} from source {source_id}")
+        return citation_id
+
+    def merge_sources(self, keep: int, drop: int) -> None:
+        """Merge source ``drop`` into ``keep`` when drop adds no text keep lacks; delete drop.
+
+        Every non-empty field of drop's language rows must equal keep's or be contained in
+        it. All citations and any notes/media on drop's token move to keep first; drop is
+        deleted only after nothing is left pointing at it.
+        """
+        if keep == drop:
+            raise EditError("keep and drop are the same source")
+        for source_id in (keep, drop):
+            if (
+                self.db.execute(
+                    "SELECT 1 FROM source_main_data WHERE source_id=?", (source_id,)
+                ).fetchone()
+                is None
+            ):
+                raise EditError(f"source {source_id} not found")
+        lang_fields = (
+            "title",
+            "abbreviation",
+            "author",
+            "publisher",
+            "agency",
+            "text",
+            "type",
+            "media",
+        )
+        columns = ", ".join(lang_fields)
+        keep_lang = {
+            r[0]: r[1:]
+            for r in self.db.execute(
+                f"SELECT data_language, {columns} FROM source_lang_data WHERE source_id=?",
+                (keep,),
+            )
+        }
+        drop_lang = self.db.execute(
+            f"SELECT data_language, {columns} FROM source_lang_data WHERE source_id=?", (drop,)
+        ).fetchall()
+        conflicts: list[str] = []
+        for language, *drop_values in drop_lang:
+            keep_values = keep_lang.get(language)
+            for i, name in enumerate(lang_fields):
+                drop_text = drop_values[i] or ""
+                if not drop_text:
+                    continue
+                keep_text = (keep_values[i] if keep_values else "") or ""
+                if drop_text not in keep_text:
+                    conflicts.append(name)
+        if conflicts:
+            names = ", ".join(dict.fromkeys(conflicts))
+            raise EditError(f"source {drop} has fields not in source {keep}: {names}")
+        self._require_repository_tables()
+        moved = self.db.execute(
+            "UPDATE citation_main_data SET source_id=? WHERE source_id=?", (keep, drop)
+        ).rowcount
+        tokens = self._tokens("source_main_data", "source_id", drop, 8)
+        notes = media = 0
+        if tokens and self._has_refs(tokens):
+            target = self._main_token("source_main_data", "source_id", keep, 8)
+            refs = self._move_refs(tokens, target, keep, 8)
+            moved += refs["citations"]
+            notes, media = refs["notes"], refs["media"]
+        self.db.execute("DELETE FROM source_lang_data WHERE source_id=?", (drop,))
+        self.db.execute("DELETE FROM source_main_data WHERE source_id=?", (drop,))
+        for token in tokens:
+            if not self._token_used(token):
+                self.db.execute("DELETE FROM token_on_item WHERE token_on_item_id=?", (token,))
+        self.log.append(
+            f"source {drop} merged into {keep}: {moved} citations, {notes} notes, "
+            f"{media} media moved"
+        )
+
+    def delete_source(self, source_id: int) -> None:
+        """Delete an unused source and its token; refuse when citations, notes or media use it."""
+        if (
+            self.db.execute(
+                "SELECT 1 FROM source_main_data WHERE source_id=?", (source_id,)
+            ).fetchone()
+            is None
+        ):
+            raise EditError(f"source {source_id} not found")
+        cited = self.db.execute(
+            "SELECT count(*) FROM citation_main_data WHERE source_id=?", (source_id,)
+        ).fetchone()[0]
+        if cited:
+            raise EditError(f"source {source_id} is used by {cited} citations")
+        tokens = self._tokens("source_main_data", "source_id", source_id, 8)
+        if tokens and self._has_refs(tokens):
+            raise EditError(f"source {source_id} has notes or media attached")
+        self._require_repository_tables()
+        title_row = self.db.execute(
+            "SELECT title FROM source_lang_data WHERE source_id=? AND data_language=?",
+            (source_id, POLISH),
+        ).fetchone()
+        if title_row is None:
+            title_row = self.db.execute(
+                "SELECT title FROM source_lang_data WHERE source_id=? LIMIT 1", (source_id,)
+            ).fetchone()
+        title = title_row[0] if title_row else ""
+        self.db.execute("DELETE FROM source_lang_data WHERE source_id=?", (source_id,))
+        self.db.execute("DELETE FROM source_main_data WHERE source_id=?", (source_id,))
+        for token in tokens:
+            if not self._token_used(token):
+                self.db.execute("DELETE FROM token_on_item WHERE token_on_item_id=?", (token,))
+        self.log.append(f"source {source_id} deleted: {title}")
+
     # -- merging duplicate people
     def _has_table(self, name: str) -> bool:
         return bool(
@@ -789,6 +1106,32 @@ class Session:
                     f"SELECT 1 FROM {table} WHERE external_token_on_item_id=? LIMIT 1", (token,)
                 ).fetchone():
                     return True
+        return False
+
+    def _token_used(self, token: int) -> bool:
+        """True when any main, citation or connection row still points at ``token``."""
+        places = (
+            ("individual_main_data", "token_on_item_id"),
+            ("individual_data_set", "token_on_item_id"),
+            ("individual_fact_main_data", "token_on_item_id"),
+            ("family_main_data", "token_on_item_id"),
+            ("family_fact_main_data", "token_on_item_id"),
+            ("media_item_main_data", "token_on_item_id"),
+            ("note_main_data", "token_on_item_id"),
+            ("source_main_data", "token_on_item_id"),
+            ("citation_main_data", "token_on_item_id"),
+            ("citation_main_data", "external_token_on_item_id"),
+            ("media_item_to_item_connection", "external_token_on_item_id"),
+            ("note_to_item_connection", "external_token_on_item_id"),
+        )
+        for table, column in places:
+            if (
+                self._has_table(table)
+                and self.db.execute(
+                    f"SELECT 1 FROM {table} WHERE {column}=? LIMIT 1", (token,)
+                ).fetchone()
+            ):
+                return True
         return False
 
     def _fact_cols(self, kind: str) -> tuple[str, str, str, str, int]:

@@ -816,6 +816,12 @@ _OPERATION_FIELDS: dict[str, tuple[str, ...]] = {
     "merge_facts": ("kind", "keep_fact_id", "drop_fact_id"),
     "move_fact": ("kind", "fact_id", "to_id"),
     "delete_fact": ("kind", "fact_id"),
+    "add_repository": ("name",),
+    "add_source": ("title",),
+    "set_source": ("source_id",),
+    "add_citation": ("source_id", "kind", "target_id"),
+    "merge_sources": ("keep_source_id", "drop_source_id"),
+    "delete_source": ("source_id",),
 }
 
 
@@ -846,6 +852,20 @@ def _validate_operations(operations: list[dict[str, Any]]) -> list[dict[str, Any
             if not any(field in op for field in edit.Session.NAME_FIELDS):
                 choices = ", ".join(edit.Session.NAME_FIELDS)
                 raise ToolError(f"operation {index} (set_name): give at least one of {choices}")
+        if name == "set_source":
+            if not isinstance(op.get("language", edit.POLISH), int) or isinstance(
+                op.get("language"), bool
+            ):
+                raise ToolError(f"operation {index} (set_source): language must be an integer")
+            if not any(field in op for field in edit.Session.SOURCE_FIELDS):
+                choices = ", ".join(edit.Session.SOURCE_FIELDS)
+                raise ToolError(f"operation {index} (set_source): give at least one of {choices}")
+        if name == "add_citation":
+            kinds = edit.Session.CITATION_KINDS
+            if op["kind"] not in kinds:
+                raise ToolError(
+                    f"operation {index} (add_citation): kind must be one of {', '.join(kinds)}"
+                )
     return operations
 
 
@@ -862,6 +882,11 @@ _ID_FIELDS = frozenset(
         "keep_fact_id",
         "drop_fact_id",
         "to_id",
+        "source_id",
+        "repository_id",
+        "target_id",
+        "keep_source_id",
+        "drop_source_id",
     }
 )
 
@@ -951,6 +976,40 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         session.move_fact(op["kind"], op["fact_id"], op["to_id"])
     elif name == "delete_fact":
         session.delete_fact(op["kind"], op["fact_id"])
+    elif name == "add_repository":
+        created = session.add_repository(
+            op["name"],
+            address=op.get("address", ""),
+            website=op.get("website", ""),
+            email=op.get("email", ""),
+            phone=op.get("phone", ""),
+        )
+    elif name == "add_source":
+        created = session.add_source(
+            op["title"],
+            author=op.get("author", ""),
+            publisher=op.get("publisher", ""),
+            abbreviation=op.get("abbreviation", ""),
+            text=op.get("text", ""),
+            type=op.get("type", ""),
+            repository_id=op.get("repository_id"),
+        )
+    elif name == "set_source":
+        fields = {k: op[k] for k in edit.Session.SOURCE_FIELDS if k in op}
+        session.set_source(op["source_id"], language=op.get("language", edit.POLISH), **fields)
+    elif name == "add_citation":
+        created = session.add_citation(
+            op["source_id"],
+            op["kind"],
+            op["target_id"],
+            page=op.get("page", ""),
+            description=op.get("description", ""),
+            confidence=op.get("confidence"),
+        )
+    elif name == "merge_sources":
+        session.merge_sources(op["keep_source_id"], op["drop_source_id"])
+    elif name == "delete_source":
+        session.delete_source(op["source_id"])
     if created is not None and op.get("ref"):
         refs[str(op["ref"])] = created
 
@@ -982,9 +1041,22 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         "...', descriptions are joined, note is appended, citations, notes and media move "
         "over, then the other record is deleted), "
         "{op:'move_fact', kind, fact_id, to_id} (to another person or family, with its "
-        "sources and media), or "
+        "sources and media), "
         "{op:'delete_fact', kind, fact_id} (only a fact that records nothing; anything else "
-        "must be merged); kind is 'individual' or "
+        "must be merged), "
+        "{op:'add_repository', name, address?, website?, email?, phone?, ref?}, "
+        "{op:'add_source', title, author?, publisher?, abbreviation?, text?, type?, "
+        "repository_id?, ref?}, "
+        "{op:'set_source', source_id, language? (16 Polish), title?, author?, publisher?, "
+        "abbreviation?, text?, type?}, "
+        "{op:'add_citation', source_id, kind:'person'|'family'|'individual_fact'|"
+        "'family_fact', target_id, page?, description?, confidence? (0-4, default 4 direct "
+        "and primary), ref?}, "
+        "{op:'merge_sources', keep_source_id, drop_source_id} (only when every non-empty "
+        "field of the dropped source equals or is contained in the kept one; moves its "
+        "citations, notes and media, then deletes it), "
+        "{op:'delete_source', source_id} (only a source with no citations, notes or media); "
+        "kind for facts is 'individual' or "
         "'family'. An operation that creates a record can carry ref:'name'; later "
         "operations use '$name' in place of the new id (returned under created). "
         "Preview first (apply=false, the default): nothing is written and the "

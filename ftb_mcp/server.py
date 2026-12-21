@@ -951,17 +951,21 @@ def _validate_merge_pairs(label: str, pairs: list[list[int]] | None) -> list[tup
         "merged. Call again with apply=true only after the user confirms. MyHeritage "
         "Family Tree Builder must be closed to apply. Every apply makes an automatic "
         "backup in the project's Backup folder and refreshes the server's read copy; "
-        "changes reach MyHeritage on the next Family Tree Builder sync."
+        "changes reach MyHeritage on the next Family Tree Builder sync. unlink_children, "
+        "pairs [family_id, person_id] run after the merges, detaches a wrong parent family "
+        "from a merged person (person reports list such people under parent_families)."
     )
 )
 def merge_records(
     persons: list[list[int]] | None = None,
     families: list[list[int]] | None = None,
+    unlink_children: list[list[int]] | None = None,
     apply: bool = False,
 ) -> dict[str, Any]:
     person_pairs = _validate_merge_pairs("persons", persons)
     family_pairs = _validate_merge_pairs("families", families)
-    if not person_pairs and not family_pairs:
+    unlink_pairs = _validate_merge_pairs("unlink_children", unlink_children)
+    if not person_pairs and not family_pairs and not unlink_pairs:
         raise ToolError("provide at least one person or family pair to merge")
     project = _require_project()
     session = edit.Session(project, project.parent.parent / "Backup")
@@ -970,6 +974,8 @@ def merge_records(
         try:
             person_reports = [session.merge_persons(keep, drop) for keep, drop in person_pairs]
             family_reports = [session.merge_families(keep, drop) for keep, drop in family_pairs]
+            for family_id, person_id in unlink_pairs:
+                session.unlink_child(family_id, person_id)
             changes = list(session.log)
             if not apply:
                 running = edit.ftb_running()

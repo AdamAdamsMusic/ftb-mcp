@@ -65,8 +65,8 @@ claude mcp add --transport http ftb http://127.0.0.1:8000/mcp
 
 | Tool | Purpose |
 |---|---|
-| `edit_tree` | Apply a list of operations to the live `.ftb`: set or clear a fact date, set a place, replace/append a fact description, add an individual fact, replace a spouse link, or attach an image |
-| `merge_records` | Merge duplicate people (`persons`) and/or duplicate families (`families`) together in one step and one backup; each pair is `[keep_id, drop_id]`, people merged first, folding equal names, facts and events and moving the rest, with reports |
+| `edit_tree` | Apply a list of operations to the live `.ftb`: set or clear a fact date, set a place, replace/append a fact description, add a person, a family, a person or family fact, link or unlink a child, set name fields or remove an alternate name, replace a spouse link, or attach an image. A created record can be referenced by later operations in the same call (`ref: 'x'`, then `'$x'`) |
+| `merge_records` | Merge duplicate people (`persons`) and/or duplicate families (`families`) together in one step and one backup, then detach wrong parent links (`unlink_children`); each pair is `[keep_id, drop_id]`, people merged first, folding equal names, facts and events and moving the rest, with reports |
 
 Both tools **preview first**: `apply=false` is the default and writes nothing. Show the
 preview to the user and call again with `apply=true` only after confirmation. MyHeritage

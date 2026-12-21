@@ -335,3 +335,66 @@ def test_consistency_paging_has_total_counts_and_stable_pages(tmp_path):
         assert first["results"] + second["results"] == all_rows["results"][:2]
     finally:
         db.close()
+
+
+def test_married_surname_follows_the_order_of_marriages(tmp_path):
+    additions = """0 @I40@ INDI
+1 NAME Magdalena /Foltyn/
+2 _MARNM Woźniak pv Mazurek
+1 SEX F
+0 @I41@ INDI
+1 NAME Jan /Mazurek/
+1 SEX M
+0 @I42@ INDI
+1 NAME Józef /Woźniak/
+1 SEX M
+0 @I43@ INDI
+1 NAME Anna /Nowak/
+2 _MARNM Kowalska
+1 NAME Mazur
+2 TYPE former
+1 SEX F
+0 @I44@ INDI
+1 NAME Piotr /Mazur/
+1 SEX M
+0 @I45@ INDI
+1 NAME Jan /Kowalski/
+1 SEX M
+0 @F40@ FAM
+1 HUSB @I41@
+1 WIFE @I40@
+1 MARR
+2 DATE 1810
+0 @F41@ FAM
+1 HUSB @I42@
+1 WIFE @I40@
+1 MARR
+2 DATE 1817
+0 @F42@ FAM
+1 HUSB @I44@
+1 WIFE @I43@
+1 MARR
+2 DATE 1800
+0 @F43@ FAM
+1 HUSB @I45@
+1 WIFE @I43@
+1 MARR
+2 DATE 1805
+""".encode()
+    path = tmp_path / "married-names.ged"
+    path.write_bytes(GEDCOM.rsplit(b"0 TRLR", 1)[0] + additions + b"0 TRLR\n")
+    db = open_gedcom(path)
+    try:
+        index = TreeIndex(db, lang=0)
+        result = check_consistency(db, index, 0, checks=["married_surname_mismatch"], limit=100)
+        rows = result["results"]
+        # only Magdalena: notation in the married surname and Mazurek missing from former;
+        # Anna (Kowalska after Kowalski, former Mazur) follows the convention
+        assert len(rows) == 1
+        assert rows[0]["details"] == {
+            "expected_married_surname": "Woźniak",
+            "expected_former_surnames": ["Mazurek"],
+            "missing_former_surnames": ["Mazurek"],
+        }
+    finally:
+        db.close()

@@ -913,7 +913,9 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         session.link_child(op["family_id"], op["person_id"])
     elif name == "set_name":
         fields = {k: op[k] for k in edit.Session.NAME_FIELDS if k in op}
-        session.set_name(op["person_id"], op.get("data_set"), **fields)
+        session.set_name(
+            op["person_id"], op.get("data_set"), language=op.get("language", edit.POLISH), **fields
+        )
     elif name == "remove_name_set":
         session.remove_name_set(op["person_id"], op["data_set"])
     elif name == "replace_spouse":
@@ -939,8 +941,8 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         "deceased? (default true), ref?}, "
         "{op:'add_family', husband_id|null, wife_id|null, status? (3 married), ref?}, "
         "{op:'link_child', family_id, person_id}, "
-        "{op:'set_name', person_id, data_set?, first_name?, last_name?, married_surname?, "
-        "former_name?, aka?, nickname?} (data_set defaults to the main name), "
+        "{op:'set_name', person_id, data_set?, language? (16 Polish), first_name?, last_name?, "
+        "married_surname?, former_name?, aka?, nickname?} (data_set defaults to the main name), "
         "{op:'remove_name_set', person_id, data_set} (an alternate name without sources), "
         "{op:'replace_spouse', family_id, old_person_id, new_person_id}, "
         "{op:'unlink_child', family_id, person_id} (detach a wrong parent family; the "

@@ -48,6 +48,10 @@ CHECKS: dict[str, str] = {
         "gender forms."
     ),
     "place_looks_like_date": "A fact's place value looks like a year or calendar date.",
+    "married_surname_mismatch": (
+        "A woman's married surname is not her last husband's surname, or her former surname "
+        "lacks an earlier husband's (marriages ordered by date, else by first child's birth)."
+    ),
     "multiple_birth_facts": "A person has more than one live BIRT fact.",
     "multiple_death_facts": "A person has more than one live DEAT fact.",
     "disconnected_person": "A person has no recorded parents, spouses, or children.",
@@ -965,6 +969,67 @@ def check_consistency(
                             "threshold_years": 15,
                         },
                     )
+
+    # Married surnames follow the recorded marriages: the last husband's surname in
+    # married_surname, the earlier husbands' in former_name. Marriages are ordered by
+    # marriage date, else by the first child's birth; a woman with an undated marriage or an
+    # empty married surname is skipped.
+    for woman_id, family_ids_of_woman in index.spouse_families.items():
+        woman = index.people.get(woman_id)
+        if woman is None or woman.gender != "F" or not woman.married_surname:
+            continue
+        marriages: list[tuple[date, str, int]] = []
+        undated = False
+        for fid in dict.fromkeys(family_ids_of_woman):
+            husbands = [
+                index.people[pid]
+                for pid in index.family_spouses.get(fid, [])
+                if pid != woman_id and pid in index.people and index.people[pid].last_name
+            ]
+            if not husbands:
+                continue
+            starts = [
+                _fact_range(fact)[0]
+                for fact in f_facts.get(fid, [])
+                if fact["gedcom_tag"] == "MARR" and _fact_range(fact)[0]
+            ] or [
+                _birth_range(p_facts, child)[0]
+                for child, _ in index.family_children.get(fid, [])
+                if _birth_range(p_facts, child)[0]
+            ]
+            if not starts:
+                undated = True
+                break
+            surname = re.sub(r"\s*\(.*?\)", "", husbands[0].last_name).strip()
+            marriages.append((min(starts), surname, husbands[0].person_id))
+        if undated or not marriages:
+            continue
+        marriages.sort()
+        last_surname = marriages[-1][1]
+        earlier = [surname for _, surname, _ in marriages[:-1]]
+        former_words = re.split(r"[,\s]+", woman.former_name or "")
+        missing = [
+            surname
+            for surname in earlier
+            if not any(_same_surname_or_gender_form(surname, word) for word in former_words if word)
+        ]
+        if _same_surname_or_gender_form(woman.married_surname, last_surname) and not missing:
+            continue
+        add(
+            "married_surname_mismatch",
+            [woman_id] + [pid for _, _, pid in marriages],
+            (
+                f"{_person_name(index, woman_id)}: married surname {woman.married_surname!r}, "
+                f"former {woman.former_name!r}; marriages in order: "
+                f"{', '.join(surname for _, surname, _ in marriages)}."
+            ),
+            severity="info",
+            details={
+                "expected_married_surname": last_surname,
+                "expected_former_surnames": earlier,
+                "missing_former_surnames": missing,
+            },
+        )
 
     # Places shared by person and family facts.
     place_occurrences: list[tuple[str, int, list[int], dict[str, Any]]] = []

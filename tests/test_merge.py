@@ -373,3 +373,27 @@ def test_merge_families_rejects_same_people_in_swapped_roles(project: Path) -> N
     with pytest.raises(edit.EditError):
         s.merge_families(3, DUP_FAMILY)
     s.rollback()
+
+
+def _row(first, last, married="", former="", lang=16):
+    # (data_language, first, last, prefix, suffix, nickname, religious, former, married, alias, aka)
+    return (lang, first, last, "", "", "", "", former, married, "", "")
+
+
+@pytest.mark.parametrize(
+    ("drop", "keep", "covered"),
+    [
+        (_row("Agnieszka", "Sobiesiak"), _row("Agnieszka", "Drozd", "Sobiesiak"), True),
+        (_row("Jadwiga", ""), _row("Jadwiga", "Budzyńska"), True),
+        (
+            _row("Magdalena", "Foltyn", "Woźniak"),
+            _row("Magdalena", "Foltyn", "Woźniak pv Mazurek"),
+            True,
+        ),
+        (_row("Zofia", "Kowal"), _row("Zofia", "Kowalska"), False),
+        (_row("Marianna", "Woźniak"), _row("Marianna", "Kobyłka"), False),
+        (_row("Jan Paweł", "Kloc"), _row("Jan", "Kloc"), False),
+    ],
+)
+def test_names_covered(drop: tuple, keep: tuple, covered: bool) -> None:
+    assert edit.Session._names_covered({drop}, {keep}) is covered

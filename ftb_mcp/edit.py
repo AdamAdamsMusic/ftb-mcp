@@ -883,18 +883,21 @@ class Session:
     @staticmethod
     def _names_covered(drop: set[tuple], keep: set[tuple]) -> bool:
         """True when every language row of ``drop`` adds nothing to keep's row in that
-        language: same first and last name, other fields empty or contained in keep's text
-        (``Woźniak`` is covered by ``Woźniak pv Mazurek``)."""
+        language. Whole words only: every word of drop's first name is in keep's first name,
+        and every word of drop's other fields is somewhere in keep's surname fields, so
+        ``Agnieszka Sobiesiak`` is covered by maiden name Drozd + married surname Sobiesiak and
+        an empty surname adds nothing, while ``Kowal`` is not covered by ``Kowalska``."""
+
+        def words(*values: str | None) -> set[str]:
+            return {w for v in values for w in (v or "").split()}
+
         by_lang = {row[0]: row for row in keep}
         for row in drop:
             other = by_lang.get(row[0])
-            if other is None or row[1:3] != other[1:3]:
+            if other is None or not words(row[1]) <= words(other[1]):
                 return False
-            for d, k in zip(row[3:], other[3:], strict=True):
-                # whole words only: 'Woźniak' is covered by 'Woźniak pv Mazurek', 'Kowal' is
-                # not covered by 'Kowalska'
-                if d and not set(d.split()) <= set((k or "").split()):
-                    return False
+            if not words(*row[2:]) <= words(*other[2:]):
+                return False
         return True
 
     def merge_persons(self, keep: int, drop: int) -> dict:

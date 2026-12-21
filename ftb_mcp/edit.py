@@ -493,7 +493,9 @@ class Session:
         """Main table, key, age column, cause-of-death column (or '') and token item type."""
         if kind == "individual":
             return "individual_fact_main_data", "individual_fact_id", "age", "cause_of_death", 3
-        return "family_fact_main_data", "family_fact_id", "spouse_age", "", 4
+        if kind == "family":
+            return "family_fact_main_data", "family_fact_id", "spouse_age", "", 4
+        raise EditError("kind must be individual or family")
 
     def _fact_state(self, fact_id: int, kind: str = "individual") -> dict:
         table, key, age_col, cause_col, _ = self._fact_cols(kind)
@@ -661,8 +663,11 @@ class Session:
             other = by_lang.get(row[0])
             if other is None or row[1:3] != other[1:3]:
                 return False
-            if any(d and d not in (k or "") for d, k in zip(row[3:], other[3:], strict=True)):
-                return False
+            for d, k in zip(row[3:], other[3:], strict=True):
+                # whole words only: 'Woźniak' is covered by 'Woźniak pv Mazurek', 'Kowal' is
+                # not covered by 'Kowalska'
+                if d and not set(d.split()) <= set((k or "").split()):
+                    return False
         return True
 
     def merge_persons(self, keep: int, drop: int) -> dict:

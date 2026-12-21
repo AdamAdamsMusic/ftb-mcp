@@ -280,3 +280,23 @@ def test_unlink_child_detaches_only_that_family(project: Path) -> None:
         con.execute("SELECT count(*) FROM individual_main_data WHERE individual_id=5").fetchone()[0]
         == 1
     )
+
+
+@pytest.mark.parametrize(
+    ("keep", "drop", "expected"),
+    [
+        ("1810", "24 DEC 1810", "drop"),
+        ("24 DEC 1810", "1810", "keep"),
+        ("DEC 1810", "24 DEC 1810", "drop"),
+        ("", "5 OCT 1862", "drop"),
+        ("5 OCT 1862", "", "keep"),
+        ("1810", "1811", None),
+        ("24 DEC 1810", "25 DEC 1810", None),
+        ("ABT 1810", "24 DEC 1810", None),
+    ],
+)
+def test_date_coverage(keep: str, drop: str, expected: str | None) -> None:
+    def enc(text: str) -> bytes:
+        return edit.encode_date(text)[0] if text else b""
+
+    assert edit._date_coverage(enc(keep), enc(drop)) == expected

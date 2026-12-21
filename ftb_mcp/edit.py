@@ -34,6 +34,8 @@ from pathlib import Path
 
 from PIL import Image
 
+from . import decode
+
 POLISH = 16
 UNDATED = 999999999
 MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
@@ -45,6 +47,37 @@ _DATE_RE = re.compile(
 
 class EditError(RuntimeError):
     """An edit could not be applied safely."""
+
+
+def _date_coverage(keep: bytes, drop: bytes) -> str | None:
+    """Which of two fact dates says everything the other says.
+
+    'same' for identical dates, 'keep' when the drop date adds nothing (it is empty or a
+    coarser form of keep's: '1810' vs '24 DEC 1810'), 'drop' when the drop date refines keep's,
+    None when they disagree. Qualified dates (ABT, BEF, AFT) only match exactly.
+    """
+    if keep == drop:
+        return "same"
+    if not drop:
+        return "keep"
+    if not keep:
+        return "drop"
+    a = _DATE_RE.match(decode.pb_text(keep, (1,)).strip().upper())
+    b = _DATE_RE.match(decode.pb_text(drop, (1,)).strip().upper())
+    if not a or not b or a.group(1) or b.group(1) or a.group(4) != b.group(4):
+        return None
+
+    def covers(fine: re.Match, coarse: re.Match) -> bool:
+        return all(
+            c is None or c == f
+            for f, c in zip(fine.groups()[1:3], coarse.groups()[1:3], strict=True)
+        )
+
+    if covers(a, b):
+        return "keep"
+    if covers(b, a):
+        return "drop"
+    return None
 
 
 # ------------------------------------------------------------------ protobuf
@@ -579,7 +612,8 @@ class Session:
         k, d = self._fact_state(keep_fact, kind), self._fact_state(drop_fact, kind)
         if (k["token"], k["type"]) != (d["token"], d["type"]):
             return "different event"
-        if k["date"] != d["date"]:
+        coverage = _date_coverage(k["date"], d["date"])
+        if coverage is None:
             return "different date"
         if (
             d["places"]
@@ -606,6 +640,15 @@ class Session:
                     parts.append(kv + b"|" + dv)
             merged[lang] = (parts[0], parts[1])
         # nothing is lost: apply
+        if coverage == "drop":
+            self.db.execute(
+                f"UPDATE {table} SET date=(SELECT date FROM {table} WHERE {key}=?), "
+                f"sorted_date=(SELECT sorted_date FROM {table} WHERE {key}=?), "
+                f"lower_bound_search_date=(SELECT lower_bound_search_date FROM {table} "
+                f"WHERE {key}=?), upper_bound_search_date=(SELECT upper_bound_search_date "
+                f"FROM {table} WHERE {key}=?) WHERE {key}=?",
+                (drop_fact, drop_fact, drop_fact, drop_fact, keep_fact),
+            )
         lang_table = f"{kind}_fact_lang_data"
         for lang, (header, cause) in merged.items():
             if lang in k["langs"]:

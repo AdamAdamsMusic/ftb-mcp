@@ -857,6 +857,8 @@ _OPERATION_FIELDS: dict[str, tuple[str, ...]] = {
     "delete_source": ("source_id",),
     "add_note": ("kind", "target_id", "text"),
     "edit_note": ("note_id", "find", "replace"),
+    "set_cause": ("fact_id", "text"),
+    "set_event_type": ("fact_id", "label"),
 }
 
 
@@ -1094,6 +1096,10 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         )
     elif name == "edit_note":
         session.edit_note(op["note_id"], op["find"], op["replace"])
+    elif name == "set_cause":
+        session.set_cause(op["fact_id"], op["text"])
+    elif name == "set_event_type":
+        session.set_event_type(op["fact_id"], op["label"])
     if created is not None and op.get("ref"):
         refs[str(op["ref"])] = created
 
@@ -1157,7 +1163,9 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         "text, private? (default false), ref?} (plain text; a blank line starts a paragraph, "
         "web addresses become links), "
         "{op:'edit_note', note_id, find, replace} (find must occur exactly once; the rest of "
-        "the note and its formatting stay); "
+        "the note and its formatting stay), "
+        "{op:'set_cause', fact_id, text} (cause of death of an individual DEAT fact), "
+        "{op:'set_event_type', fact_id, label} (name of a custom individual fact); "
         "kind for facts is 'individual' or "
         "'family'. An operation that creates a record can carry ref:'name'; later "
         "operations use '$name' in place of the new id (returned under created). "

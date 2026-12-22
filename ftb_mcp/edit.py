@@ -527,6 +527,49 @@ class Session:
         self.touched.update(self._people_of_fact(kind, fact_id))
         self.log.append(f"{kind} fact {fact_id}: description -> {text}")
 
+    def set_cause(self, fact_id: int, text: str) -> None:
+        """Set the Polish cause of death of a DEAT fact."""
+        person, token = self._one(
+            "SELECT individual_id, token FROM individual_fact_main_data WHERE individual_fact_id=?",
+            (fact_id,),
+        )
+        if token != "DEAT":
+            raise EditError(f"individual fact {fact_id} is {token}, not a death")
+        cur = self.db.execute(
+            "UPDATE individual_fact_lang_data SET cause_of_death=? "
+            "WHERE individual_fact_id=? AND data_language=?",
+            (text, fact_id, POLISH),
+        )
+        if cur.rowcount == 0:
+            self.db.execute(
+                "INSERT INTO individual_fact_lang_data "
+                "(individual_fact_id, data_language, cause_of_death) VALUES (?,?,?)",
+                (fact_id, POLISH, text),
+            )
+        self.touched.add(person)
+        self.log.append(f"individual fact {fact_id}: cause of death -> {text}")
+
+    def set_event_type(self, fact_id: int, label: str) -> None:
+        """Name a custom individual fact: an EVEN fact with the name in ``fact_type``.
+
+        FTB can also use the name itself as the tag and then drops its non-ASCII letters.
+        """
+        person, token = self._one(
+            "SELECT individual_id, token FROM individual_fact_main_data WHERE individual_fact_id=?",
+            (fact_id,),
+        )
+        if re.fullmatch(r"[A-Z_]+", token) and token != "EVEN":
+            raise EditError(f"individual fact {fact_id} is {token}, not a custom fact")
+        if not 0 < len(label.strip()) <= 100:
+            raise EditError("a custom fact name needs 1-100 characters")
+        self.db.execute(
+            "UPDATE individual_fact_main_data SET token='EVEN', fact_type=? "
+            "WHERE individual_fact_id=?",
+            (label.strip(), fact_id),
+        )
+        self.touched.add(person)
+        self.log.append(f"individual fact {fact_id}: custom type {label.strip()}")
+
     def set_place(self, kind: str, fact_id: int, place: str) -> None:
         table, key = self._fact_table(kind)
         place_id = self._one(f"SELECT place_id FROM {table} WHERE {key}=?", (fact_id,))[0]

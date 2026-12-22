@@ -81,3 +81,36 @@ def test_edit_note_changes_one_place_and_keeps_markup(project: Path) -> None:
         0
     ] == ("<p>z jedną z si&oacute;str</p>\n<p>powr&oacute;ciła rodzina i rodzina</p>")
     s.rollback()
+
+
+def test_set_cause_changes_only_a_death(project: Path) -> None:
+    s = _session(project)
+    s.set_cause(11, "niewydolność serca")
+    query = (
+        "SELECT cause_of_death FROM individual_fact_lang_data "
+        "WHERE individual_fact_id=? AND data_language=16"
+    )
+    assert s.db.execute(query, (11,)).fetchall() == [("niewydolność serca",)]
+    s.set_cause(11, "tyfus")
+    assert s.db.execute(query, (11,)).fetchall() == [("tyfus",)]
+    assert s.touched == {3}
+    with pytest.raises(edit.EditError, match="not a death"):
+        s.set_cause(10, "x")
+    s.rollback()
+
+
+def test_set_event_type_repairs_a_custom_tag_and_refuses_standard_facts(project: Path) -> None:
+    s = _session(project)
+    s.db.execute(
+        "UPDATE individual_fact_main_data SET token='List o mierci', fact_type='' "
+        "WHERE individual_fact_id=6"
+    )
+    s.set_event_type(6, "List o śmierci")
+    assert s.db.execute(
+        "SELECT token, fact_type FROM individual_fact_main_data WHERE individual_fact_id=6"
+    ).fetchone() == ("EVEN", "List o śmierci")
+    with pytest.raises(edit.EditError, match="not a custom fact"):
+        s.set_event_type(1, "x")
+    with pytest.raises(edit.EditError, match="1-100 characters"):
+        s.set_event_type(6, " ")
+    s.rollback()

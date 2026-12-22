@@ -367,6 +367,29 @@ class Session:
         state = "deceased" if deceased else "living"
         self.log.append(f"person {person}: {state} (is_alive {current} -> {value})")
 
+    def set_gender(self, person: int, gender: str) -> None:
+        """Set M, F or U. Refused for a spouse: the family stores husband and wife roles."""
+        if gender not in {"M", "F", "U"}:
+            raise EditError("gender must be M, F or U")
+        (current,) = self._one(
+            "SELECT gender FROM individual_main_data WHERE individual_id=? AND delete_flag=0",
+            (person,),
+        )
+        if current == gender:
+            return
+        spouse = self.db.execute(
+            "SELECT family_id FROM family_individual_connection WHERE individual_id=? "
+            "AND delete_flag=0 AND individual_role_type IN (2,3)",
+            (person,),
+        ).fetchone()
+        if spouse:
+            raise EditError(f"person {person} is a spouse in family {spouse[0]}")
+        self.db.execute(
+            "UPDATE individual_main_data SET gender=? WHERE individual_id=?", (gender, person)
+        )
+        self.touched.add(person)
+        self.log.append(f"person {person}: gender {current} -> {gender}")
+
     def _link(self, family: int, person: int, role: int) -> None:
         self.db.execute(
             "INSERT INTO family_individual_connection (delete_flag, create_timestamp, family_id, "
@@ -763,6 +786,77 @@ class Session:
         self.touched.update(self._people_of_fact(kind, fact_id))
         self.log.append(f"{kind} fact {fact_id}: attached media {media_id} '{title}'")
         return media_id
+
+    def _media_links(self, media_id: int) -> list[tuple[int, int | None]]:
+        """Active (connection id, target token) links of a media item."""
+        self._one(
+            "SELECT 1 FROM media_item_main_data WHERE media_item_id=? AND delete_flag=0",
+            (media_id,),
+        )
+        return self.db.execute(
+            "SELECT media_item_to_item_connection_id, external_token_on_item_id "
+            "FROM media_item_to_item_connection WHERE media_item_id=? AND delete_flag=0",
+            (media_id,),
+        ).fetchall()
+
+    def link_media(self, media_id: int, kind: str, target_id: int) -> None:
+        """Also show an existing scan or photo on a person, family or fact; its other links
+        stay."""
+        links = self._media_links(media_id)
+        token, owners = self._citation_target(kind, target_id)
+        if any(linked == token for _, linked in links):
+            raise EditError(f"media {media_id} is already on {kind} {target_id}")
+        self.db.execute(
+            "INSERT INTO media_item_to_item_connection (media_item_id, guid, delete_flag, "
+            "token_entity_id, token_item_type, external_token_on_item_id) VALUES (?,?,0,?,?,?)",
+            (
+                media_id,
+                uuid.uuid4().hex,
+                target_id,
+                self.CITATION_KINDS.index(kind) + 1,
+                token,
+            ),
+        )
+        self.touched.update(owners)
+        self.log.append(f"media {media_id}: linked to {kind} {target_id}")
+
+    def unlink_media(
+        self, media_id: int, kind: str, target_id: int, *, allow_last: bool = False
+    ) -> None:
+        """Remove one wrong link of a scan or photo with FTB's soft delete. The last link goes
+        only with ``allow_last``: the item then stays in the photo library, on nobody."""
+        links = self._media_links(media_id)
+        token, owners = self._citation_target(kind, target_id)
+        wrong = [connection for connection, linked in links if linked == token]
+        if not wrong:
+            raise EditError(f"media {media_id} is not on {kind} {target_id}")
+        if len(wrong) == len(links) and not allow_last:
+            raise EditError(f"{kind} {target_id} is the only link of media {media_id}")
+        self.db.executemany(
+            "UPDATE media_item_to_item_connection SET delete_flag=1 "
+            "WHERE media_item_to_item_connection_id=?",
+            [(connection,) for connection in wrong],
+        )
+        self.touched.update(owners)
+        self.log.append(f"media {media_id}: unlinked from {kind} {target_id}")
+
+    def set_media_title(self, media_id: int, title: str) -> None:
+        """Rename a scan or photo in every language row; the file keeps its name."""
+        if not title.strip():
+            raise EditError("media title must not be empty")
+        links = self._media_links(media_id)
+        updated = self.db.execute(
+            "UPDATE media_item_lang_data SET title=? WHERE media_item_id=?", (title, media_id)
+        ).rowcount
+        if not updated:
+            self.db.execute(
+                "INSERT INTO media_item_lang_data (media_item_id, data_language, title, "
+                "description) VALUES (?,0,?,'')",
+                (media_id, title),
+            )
+        for _, token in links:
+            self.touched.update(self._citation_owners(token))
+        self.log.append(f"media {media_id}: title -> {title}")
 
     # -- sources, repositories and citations
     SOURCE_FIELDS = ("title", "author", "publisher", "abbreviation", "text", "type")

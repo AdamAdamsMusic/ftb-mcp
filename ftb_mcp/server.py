@@ -832,6 +832,7 @@ _OPERATION_FIELDS: dict[str, tuple[str, ...]] = {
     "add_family_fact": ("family_id", "tag"),
     "add_person": ("first_name", "last_name", "gender"),
     "set_deceased": ("person_id",),
+    "set_gender": ("person_id", "gender"),
     "add_family": ("husband_id", "wife_id"),
     "link_child": ("family_id", "person_id"),
     "set_name": ("person_id",),
@@ -840,6 +841,9 @@ _OPERATION_FIELDS: dict[str, tuple[str, ...]] = {
     "unlink_child": ("family_id", "person_id"),
     "unlink_spouse": ("family_id", "person_id"),
     "attach_image": ("kind", "fact_id", "path", "title"),
+    "link_media": ("media_id", "kind", "target_id"),
+    "unlink_media": ("media_id", "kind", "target_id"),
+    "set_media_title": ("media_id", "title"),
     "merge_facts": ("kind", "keep_fact_id", "drop_fact_id"),
     "move_fact": ("kind", "fact_id", "to_id"),
     "delete_fact": ("kind", "fact_id"),
@@ -897,9 +901,12 @@ def _validate_operations(operations: list[dict[str, Any]]) -> list[dict[str, Any
                 )
         if name == "set_deceased" and not isinstance(op.get("deceased", True), bool):
             raise ToolError(f"operation {index} (set_deceased): deceased must be true or false")
-        if name == "move_citation" and op["kind"] not in edit.Session.CITATION_KINDS:
+        if (
+            name in ("move_citation", "link_media", "unlink_media")
+            and op["kind"] not in edit.Session.CITATION_KINDS
+        ):
             kinds = ", ".join(edit.Session.CITATION_KINDS)
-            raise ToolError(f"operation {index} (move_citation): kind must be one of {kinds}")
+            raise ToolError(f"operation {index} ({name}): kind must be one of {kinds}")
         if name == "set_citation" and not any(
             field in op for field in ("page", "description", "confidence")
         ):
@@ -929,6 +936,7 @@ _ID_FIELDS = frozenset(
         "keep_source_id",
         "drop_source_id",
         "citation_id",
+        "media_id",
     }
 )
 
@@ -990,6 +998,8 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         )
     elif name == "set_deceased":
         session.set_deceased(op["person_id"], op.get("deceased", True))
+    elif name == "set_gender":
+        session.set_gender(op["person_id"], op["gender"])
     elif name == "add_family":
         created = session.add_family(op["husband_id"], op["wife_id"], op.get("status", 3))
     elif name == "link_child":
@@ -1009,6 +1019,14 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         session.unlink_spouse(op["family_id"], op["person_id"])
     elif name == "attach_image":
         created = session.attach_image(op["kind"], op["fact_id"], Path(op["path"]), op["title"])
+    elif name == "link_media":
+        session.link_media(op["media_id"], op["kind"], op["target_id"])
+    elif name == "unlink_media":
+        session.unlink_media(
+            op["media_id"], op["kind"], op["target_id"], allow_last=op.get("allow_last") is True
+        )
+    elif name == "set_media_title":
+        session.set_media_title(op["media_id"], op["title"])
     elif name == "merge_facts":
         session.merge_facts(
             op["kind"],
@@ -1092,6 +1110,10 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         "{op:'unlink_spouse', family_id, person_id} (detach a wrong spouse; the family keeps "
         "the other spouse, children and events), "
         "{op:'attach_image', kind, fact_id, path, title}, "
+        "{op:'link_media', media_id, kind, target_id} (also show an existing scan on a "
+        "'person', 'family', 'individual_fact' or 'family_fact'), "
+        "{op:'unlink_media', media_id, kind, target_id, allow_last?} (remove a wrong link; the "
+        "last one only with allow_last true), {op:'set_media_title', media_id, title}, "
         "{op:'merge_facts', kind, keep_fact_id, drop_fact_id, date?, place?, note?} (two "
         "records of one event of the same person or family: the kept fact gets date/place "
         "when given, else its own values refined by the other's; every date, place or age "
@@ -1115,6 +1137,7 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         "{op:'move_citation', citation_id, kind:'person'|'family'|'individual_fact'|"
         "'family_fact', target_id} (re-attach a citation; source, page and description stay), "
         "{op:'set_deceased', person_id, deceased? (default true; false marks living)}, "
+        "{op:'set_gender', person_id, gender:'M'|'F'|'U'} (not for a spouse), "
         "{op:'merge_sources', keep_source_id, drop_source_id} (only when every non-empty "
         "field of the dropped source equals or is contained in the kept one; moves its "
         "citations, notes and media, then deletes it), "

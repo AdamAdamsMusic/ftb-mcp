@@ -262,6 +262,17 @@ def test_merge_families_after_merging_the_couple(project: Path) -> None:
     assert con.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
+def test_divorce_fact_marks_the_family_divorced(project: Path) -> None:
+    s = _session(project)
+    s.add_family_fact(DUP_FAMILY, "MARR", "1943")
+    status = "SELECT status FROM family_main_data WHERE family_id=?"
+    before = s.db.execute(status, (DUP_FAMILY,)).fetchone()[0]
+    assert before != 5
+    s.add_family_fact(DUP_FAMILY, "DIV", "ABT 1963")
+    assert s.db.execute(status, (DUP_FAMILY,)).fetchone()[0] == 5
+    s.rollback()
+
+
 def test_unlink_spouse_keeps_the_family_and_its_events(project: Path) -> None:
     s = _session(project)
     with pytest.raises(edit.EditError, match="not a spouse"):  # person 5 is a child

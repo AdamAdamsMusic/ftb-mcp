@@ -433,6 +433,9 @@ class Session:
         if description:
             self.set_description("family", fact_id, description)
         self.log.append(f"family {family}: added {token} fact {fact_id}")
+        if token == "DIV":  # FTB keeps the two together: a DIV fact and status 5
+            self.db.execute("UPDATE family_main_data SET status=5 WHERE family_id=?", (family,))
+            self.log.append(f"family {family}: status -> divorced")
         return fact_id
 
     # -- operations

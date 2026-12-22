@@ -838,6 +838,7 @@ _OPERATION_FIELDS: dict[str, tuple[str, ...]] = {
     "remove_name_set": ("person_id", "data_set"),
     "replace_spouse": ("family_id", "old_person_id", "new_person_id"),
     "unlink_child": ("family_id", "person_id"),
+    "unlink_spouse": ("family_id", "person_id"),
     "attach_image": ("kind", "fact_id", "path", "title"),
     "merge_facts": ("kind", "keep_fact_id", "drop_fact_id"),
     "move_fact": ("kind", "fact_id", "to_id"),
@@ -1004,6 +1005,8 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         session.replace_spouse(op["family_id"], op["old_person_id"], op["new_person_id"])
     elif name == "unlink_child":
         session.unlink_child(op["family_id"], op["person_id"])
+    elif name == "unlink_spouse":
+        session.unlink_spouse(op["family_id"], op["person_id"])
     elif name == "attach_image":
         created = session.attach_image(op["kind"], op["fact_id"], Path(op["path"]), op["title"])
     elif name == "merge_facts":
@@ -1085,6 +1088,8 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         "{op:'replace_spouse', family_id, old_person_id, new_person_id}, "
         "{op:'unlink_child', family_id, person_id} (detach a wrong parent family; the "
         "person stays), "
+        "{op:'unlink_spouse', family_id, person_id} (detach a wrong spouse; the family keeps "
+        "the other spouse, children and events), "
         "{op:'attach_image', kind, fact_id, path, title}, "
         "{op:'merge_facts', kind, keep_fact_id, drop_fact_id, date?, place?, note?} (two "
         "records of one event of the same person or family: the kept fact gets date/place "

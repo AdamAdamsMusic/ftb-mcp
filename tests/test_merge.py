@@ -262,6 +262,23 @@ def test_merge_families_after_merging_the_couple(project: Path) -> None:
     assert con.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
+def test_unlink_spouse_keeps_the_family_and_its_events(project: Path) -> None:
+    s = _session(project)
+    with pytest.raises(edit.EditError, match="not a spouse"):  # person 5 is a child
+        s.unlink_spouse(3, 5)
+    s.unlink_spouse(3, KEEP)
+    with pytest.raises(edit.EditError, match="only spouse"):
+        s.unlink_spouse(3, WIFE)
+    s.commit(check_running=False)
+    con = sqlite3.connect(project)
+    links = con.execute(
+        "SELECT individual_id FROM family_individual_connection WHERE family_id=3 ORDER BY 1"
+    ).fetchall()
+    assert links == [(WIFE,), (5,), (6,)]
+    events = con.execute("SELECT count(*) FROM family_fact_main_data WHERE family_id=3")
+    assert events.fetchone()[0] == 2
+
+
 def test_unlink_child_detaches_only_that_family(project: Path) -> None:
     s = _session(project)
     with pytest.raises(edit.EditError):  # person 4 is a spouse in family 3, not a child

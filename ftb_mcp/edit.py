@@ -548,6 +548,35 @@ class Session:
         self.touched.update({old_person, new_person})
         self.log.append(f"family {family_id}: spouse {old_person} -> {new_person}")
 
+    def unlink_spouse(self, family_id: int, person_id: int) -> None:
+        """Remove a wrong spouse link. The person stays, and so does the family with its other
+        spouse, children and events; a family is never left without a spouse."""
+        links = {
+            r[0]: r[1]
+            for r in self.db.execute(
+                "SELECT individual_id, family_individual_connection_id "
+                "FROM family_individual_connection WHERE family_id=? AND delete_flag=0 "
+                "AND individual_role_type IN (2,3)",
+                (family_id,),
+            )
+        }
+        if person_id not in links:
+            raise EditError(f"family {family_id}: {person_id} is not a spouse")
+        if len(links) == 1:
+            raise EditError(f"family {family_id}: {person_id} is its only spouse")
+        self.db.execute(
+            "DELETE FROM family_individual_connection WHERE family_individual_connection_id=?",
+            (links[person_id],),
+        )
+        if self._has_table("individual_family_connection_order"):
+            self.db.execute(
+                "DELETE FROM individual_family_connection_order WHERE family_id=? "
+                "AND individual_id=?",
+                (family_id, person_id),
+            )
+        self.touched.update(links)
+        self.log.append(f"family {family_id}: spouse {person_id} unlinked")
+
     def unlink_child(self, family_id: int, person_id: int) -> None:
         """Remove a wrong child link (the person stays, only this parent family is detached)."""
         rows = self.db.execute(

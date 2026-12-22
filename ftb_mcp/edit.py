@@ -30,6 +30,7 @@ import time
 import uuid
 import zlib
 from dataclasses import dataclass, field
+from html.entities import codepoint2name
 from pathlib import Path
 
 from PIL import Image
@@ -64,6 +65,31 @@ _DATE_RE = re.compile(
 
 class EditError(RuntimeError):
     """An edit could not be applied safely."""
+
+
+def _note_entities(text: str) -> str:
+    """Escape note text the way FTB's editor does: ``&oacute;`` and ``&ndash;``, but ``ą``."""
+    return "".join(
+        f"&{codepoint2name[ord(c)]};" if ord(c) in codepoint2name and c != '"' else c for c in text
+    )
+
+
+def _note_html(text: str) -> str:
+    """Plain text as the HTML FTB stores for a note."""
+    paragraphs = []
+    for block in re.split(r"\n\s*\n", text.strip()):
+        parts = re.split(r"(https?://[^\s<>\"]*[^\s<>\".,;:)\]])", block)
+        paragraphs.append(
+            "<p>"
+            + "".join(
+                f'<a href="{_note_entities(part)}">{_note_entities(part)}</a>'
+                if i % 2
+                else _note_entities(part).replace("\n", "<br />")
+                for i, part in enumerate(parts)
+            )
+            + "</p>"
+        )
+    return "\n".join(paragraphs)
 
 
 def _date_coverage(keep: bytes, drop: bytes) -> str | None:
@@ -1153,6 +1179,65 @@ class Session:
         else:
             owners = self._people_of_fact("family", target_id)
         return token, owners
+
+    def add_note(self, kind: str, target_id: int, text: str, *, private: bool = False) -> int:
+        """Attach a new Polish note to a person, family or fact, as FTB's Notes tab does.
+
+        ``text`` is plain: a blank line starts a paragraph and web addresses become links.
+        """
+        if not text.strip():
+            raise EditError("a note needs text")
+        token, owners = self._citation_target(kind, target_id)
+        note_id = self._next_id(9)
+        self.db.execute(
+            "INSERT INTO note_main_data (note_id, guid, special_note_key, privacy_level, "
+            "delete_flag, token_on_item_id) VALUES (?,?,'',?,0,NULL)",
+            (note_id, uuid.uuid4().hex, int(private)),
+        )
+        self.db.execute(
+            "INSERT INTO note_lang_data (note_id, data_language, note_text) VALUES (?,?,?)",
+            (note_id, POLISH, _note_html(text)),
+        )
+        self.db.execute(
+            "INSERT INTO note_to_item_connection (note_id, delete_flag, external_token_on_item_id) "
+            "VALUES (?,0,?)",
+            (note_id, token),
+        )
+        self.touched.update(owners)
+        self.log.append(f"{kind} {target_id}: added note {note_id}: {text.strip()}")
+        return note_id
+
+    def edit_note(self, note_id: int, find: str, replace: str) -> None:
+        """Replace ``find``, which must occur exactly once, in a note; its markup stays."""
+        if not find or find == replace:
+            raise EditError("edit_note needs a text to find and a different replacement")
+        self._one("SELECT 1 FROM note_main_data WHERE note_id=? AND delete_flag=0", (note_id,))
+        rows = self.db.execute(
+            "SELECT note_lang_data_id, note_text FROM note_lang_data WHERE note_id=?", (note_id,)
+        ).fetchall()
+        # FTB's editor stores some letters as entities (&oacute;), synced notes as plain text;
+        # a text without such letters is one form, not two
+        forms = {find: replace, _note_entities(find): _note_entities(replace)}
+        hits = [
+            (row_id, text, old, new)
+            for row_id, text in rows
+            for old, new in forms.items()
+            for _ in range(text.count(old))
+        ]
+        if len(hits) != 1:
+            raise EditError(f"note {note_id}: {find!r} occurs {len(hits)} times, expected once")
+        row_id, text, old, new = hits[0]
+        self.db.execute(
+            "UPDATE note_lang_data SET note_text=? WHERE note_lang_data_id=?",
+            (text.replace(old, new), row_id),
+        )
+        for (token,) in self.db.execute(
+            "SELECT external_token_on_item_id FROM note_to_item_connection "
+            "WHERE note_id=? AND delete_flag=0",
+            (note_id,),
+        ).fetchall():
+            self.touched.update(self._citation_owners(token))
+        self.log.append(f"note {note_id}: {find!r} -> {replace!r}")
 
     def move_citation(self, citation_id: int, kind: str, target_id: int) -> None:
         """Re-attach a citation to another person, family or fact; its source, page and

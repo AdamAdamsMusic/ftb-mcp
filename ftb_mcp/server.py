@@ -855,6 +855,8 @@ _OPERATION_FIELDS: dict[str, tuple[str, ...]] = {
     "move_citation": ("citation_id", "kind", "target_id"),
     "merge_sources": ("keep_source_id", "drop_source_id"),
     "delete_source": ("source_id",),
+    "add_note": ("kind", "target_id", "text"),
+    "edit_note": ("note_id", "find", "replace"),
 }
 
 
@@ -901,8 +903,10 @@ def _validate_operations(operations: list[dict[str, Any]]) -> list[dict[str, Any
                 )
         if name == "set_deceased" and not isinstance(op.get("deceased", True), bool):
             raise ToolError(f"operation {index} (set_deceased): deceased must be true or false")
+        if name == "add_note" and not isinstance(op.get("private", False), bool):
+            raise ToolError(f"operation {index} (add_note): private must be true or false")
         if (
-            name in ("move_citation", "link_media", "unlink_media")
+            name in ("move_citation", "link_media", "unlink_media", "add_note")
             and op["kind"] not in edit.Session.CITATION_KINDS
         ):
             kinds = ", ".join(edit.Session.CITATION_KINDS)
@@ -937,6 +941,7 @@ _ID_FIELDS = frozenset(
         "drop_source_id",
         "citation_id",
         "media_id",
+        "note_id",
     }
 )
 
@@ -1083,6 +1088,12 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         session.merge_sources(op["keep_source_id"], op["drop_source_id"])
     elif name == "delete_source":
         session.delete_source(op["source_id"])
+    elif name == "add_note":
+        created = session.add_note(
+            op["kind"], op["target_id"], op["text"], private=op.get("private", False)
+        )
+    elif name == "edit_note":
+        session.edit_note(op["note_id"], op["find"], op["replace"])
     if created is not None and op.get("ref"):
         refs[str(op["ref"])] = created
 
@@ -1141,7 +1152,12 @@ def _apply_operation(session: edit.Session, op: dict[str, Any], refs: dict[str, 
         "{op:'merge_sources', keep_source_id, drop_source_id} (only when every non-empty "
         "field of the dropped source equals or is contained in the kept one; moves its "
         "citations, notes and media, then deletes it), "
-        "{op:'delete_source', source_id} (only a source with no citations, notes or media); "
+        "{op:'delete_source', source_id} (only a source with no citations, notes or media), "
+        "{op:'add_note', kind:'person'|'family'|'individual_fact'|'family_fact', target_id, "
+        "text, private? (default false), ref?} (plain text; a blank line starts a paragraph, "
+        "web addresses become links), "
+        "{op:'edit_note', note_id, find, replace} (find must occur exactly once; the rest of "
+        "the note and its formatting stay); "
         "kind for facts is 'individual' or "
         "'family'. An operation that creates a record can carry ref:'name'; later "
         "operations use '$name' in place of the new id (returned under created). "
